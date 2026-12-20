@@ -6,6 +6,7 @@
   <title>MediDesk — Smart Medical Store (Offline + Cloud Ready)</title>
   <meta name="description" content="Fast offline-first medical store billing, barcode scanner, salt substitute comparison, batch expiry tracking, purchase, inventory, and udhaar ledger app." />
   <script src="./tailwindcss.min.js"></script>
+  <script src="./catalog_india.js"></script>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -697,6 +698,42 @@
     } catch {}
   }
 
+  function renderProductMedia(prod, size = 84) {
+    if (prod && prod.img && /^https:\/\//.test(prod.img)) {
+      const fallbackSvg = productArtworkSVG(prod, size).replace(/"/g, '&quot;');
+      return `<div class="rounded-xl overflow-hidden bg-white border border-[var(--border)] flex items-center justify-center shrink-0" style="width:${size}px;height:${size}px;">
+        <img src="${esc(prod.img)}" alt="${esc(prod.name)}" loading="lazy"
+          style="width:100%;height:100%;object-fit:contain;padding:4px;"
+          onerror="this.parentElement.innerHTML='${fallbackSvg}'" />
+      </div>`;
+    }
+    return productArtworkSVG(prod, size);
+  }
+
+  // GS1 DataMatrix parser for modern Indian Schedule H/H1 strips
+  // Example: 01089012345678901727063010AB123 -> { barcode: '8901234567890', exp: '2027-06', batch: 'AB123', isGS1: true }
+  function parseGS1Code(raw) {
+    const s = String(raw || '').replace(/\x1d/g, '|').replace(/[()]/g, '').trim();
+    const out = { raw: s, barcode: s, exp: null, batch: null, isGS1: false };
+    // AI (01) GTIN-14
+    const gtinMatch = s.match(/^(?:\]?d2|\]?C1|\]?Q3)?01(\d{14})/);
+    if (gtinMatch) {
+      out.isGS1 = true;
+      const g14 = gtinMatch[1];
+      out.barcode = g14.startsWith('0') ? g14.slice(1) : g14;
+      const rest = s.slice(gtinMatch[0].length);
+      const expM = rest.match(/17(\d{2})(\d{2})(\d{2})/);
+      if (expM) out.exp = `20${expM[1]}-${expM[2]}`;
+      const lotM = rest.match(/(?:\||^)10([^|]{1,20})/);
+      if (lotM) out.batch = lotM[1];
+      else {
+        const lotM2 = rest.match(/10([A-Za-z0-9-]{2,18})$/);
+        if (lotM2) out.batch = lotM2[1];
+      }
+    }
+    return out;
+  }
+
   function productArtworkSVG(prod, size = 76) {
     const color = prod.color || '#0284c7';
     const initials = (prod.name || 'RX').split(/\s+/).slice(0, 2).map(w => w[0]).join('').toUpperCase().slice(0, 3);
@@ -766,6 +803,8 @@
       const loaded = await StoreDB.load();
       this.state = loaded && loaded.inventory ? loaded : createDefaultState();
       if (!this.state.ui) this.state.ui = { lang: 'en', sound: true, isOffline: false };
+      if (!this.state.barcodeAliases) this.state.barcodeAliases = {};
+      if (!this.state.customCatalog) this.state.customCatalog = [];
       if (!navigator.onLine) this.state.ui.isOffline = true;
       this.save(false);
 
@@ -855,10 +894,29 @@
         || null;
     },
 
-    getAllReferenceItems() {
-      return [...this.state.inventory, ...this.state.customCatalog, ...MASTER_CATALOG];
+    getRealBarcodes() {
+      return (typeof window !== 'undefined' && Array.isArray(window.INDIA_REAL_BARCODES)) ? window.INDIA_REAL_BARCODES : [];
     },
-
+    getIndiaPharma() {
+      return (typeof window !== 'undefined' && Array.isArray(window.INDIA_PHARMA_CATALOG)) ? window.INDIA_PHARMA_CATALOG : [];
+    },
+    getAllReferenceItems() {
+      return [
+        ...this.state.inventory,
+        ...(this.state.customCatalog || []),
+        ...this.getRealBarcodes(),
+        ...this.getIndiaPharma(),
+        ...MASTER_CATALOG
+      ];
+    },
+    getDatabaseStats() {
+      return {
+        stocked: this.state.inventory.length,
+        learned: (this.state.customCatalog || []).length + Object.keys(this.state.barcodeAliases || {}).length,
+        realBarcodes: this.getRealBarcodes().length,
+        pharmaBrands: this.getIndiaPharma().length,
+      };
+    },
     findSubstitutes(prod) {
       if (!prod) return [];
       const key = prod.saltKey || normSalt(prod.salt);
@@ -868,13 +926,14 @@
       for (const item of this.getAllReferenceItems()) {
         const iKey = item.saltKey || normSalt(item.salt);
         if (iKey !== key) continue;
-        if (seen.has(item.barcode)) continue;
-        seen.add(item.barcode);
-        const localItem = this.state.inventory.find(x => x.barcode === item.barcode) || null;
+        const dedupKey = (item.name || '').toLowerCase().trim();
+        if (!dedupKey || seen.has(dedupKey)) continue;
+        seen.add(dedupKey);
+        const localItem = this.state.inventory.find(x => (item.barcode && x.barcode === item.barcode) || x.name.toLowerCase() === dedupKey) || null;
         const stockQty = localItem ? this.totalQty(localItem) : 0;
         const bestPtr = localItem && localItem.batches.length
           ? localItem.batches[0].ptr
-          : Number((item.mrp * 0.68).toFixed(2));
+          : Number(((item.mrp || 0) * 0.68).toFixed(2));
         const marginPct = item.mrp > 0 ? Math.round(((item.mrp - bestPtr) / item.mrp) * 100) : 0;
         out.push({
           ...item,
@@ -882,25 +941,33 @@
           stockQty,
           bestPtr,
           marginPct,
-          savingsVsScanned: Number((prod.mrp - item.mrp).toFixed(2)),
-          isScanned: item.barcode === prod.barcode
+          savingsVsScanned: Number(((prod.mrp || 0) - (item.mrp || 0)).toFixed(2)),
+          isScanned: (item.barcode && prod.barcode && item.barcode === prod.barcode) || dedupKey === (prod.name || '').toLowerCase().trim()
         });
       }
-      return out.sort((a, b) => a.mrp - b.mrp);
+      return out.sort((a, b) => (a.mrp || 999999) - (b.mrp || 999999));
     },
 
     async lookupBarcode(rawQuery, opts = { silent: false, jumpTab: true }) {
-      const q = String(rawQuery || '').trim();
+      const gs1 = parseGS1Code(rawQuery);
+      const q = gs1.barcode;
       if (!q) return;
       this.lastScanCode = q;
+      this.lastGS1 = gs1.isGS1 ? gs1 : null;
+      const ql = q.toLowerCase();
 
-      let localItem = this.state.inventory.find(i => i.barcode === q);
+      // 0. Check learned barcode aliases (links real scanned strip barcode -> pharma medicine!)
+      const aliasTarget = (this.state.barcodeAliases || {})[q];
+      const matchLocal = (codeOrName) =>
+        this.state.inventory.find(i => i.barcode === codeOrName) ||
+        this.state.inventory.find(i => i.name.toLowerCase() === String(codeOrName).toLowerCase());
+
+      let localItem = this.state.inventory.find(i => i.barcode === q) || (aliasTarget ? matchLocal(aliasTarget) : null);
       if (!localItem) {
-        const ql = q.toLowerCase();
         localItem = this.state.inventory.find(i => i.name.toLowerCase().includes(ql) || (i.salt || '').toLowerCase().includes(ql));
       }
       if (localItem) {
-        this.lastScanResult = { source: 'local', product: localItem, localItem, substitutes: this.findSubstitutes(localItem) };
+        this.lastScanResult = { source: 'local', product: localItem, localItem, substitutes: this.findSubstitutes(localItem), gs1: gs1.isGS1 ? gs1 : null };
         if (!opts.silent) {
           playBeep('ok');
           this.toast(this.tr(`Found in stock: ${localItem.name}`, `स्टॉक में मिला: ${localItem.name}`), 'ok');
@@ -910,66 +977,131 @@
         return;
       }
 
-      const refPool = [...this.state.customCatalog, ...MASTER_CATALOG];
-      let ref = refPool.find(i => i.barcode === q);
+      // 1. Real verified barcodes + learned customCatalog + Indian Pharma + Demo catalog (100% offline!)
+      const pool = [...(this.state.customCatalog || []), ...this.getRealBarcodes(), ...this.getIndiaPharma(), ...MASTER_CATALOG];
+      let ref = pool.find(i => i.barcode && i.barcode === q) || (aliasTarget ? pool.find(i => i.name.toLowerCase() === String(aliasTarget).toLowerCase()) : null);
       if (!ref) {
-        const ql = q.toLowerCase();
-        ref = refPool.find(i => i.name.toLowerCase().includes(ql) || (i.salt || '').toLowerCase().includes(ql));
+        ref = pool.find(i => i.name.toLowerCase().includes(ql) || (i.salt && i.salt.toLowerCase().includes(ql) && !i.salt.toLowerCase().startsWith('general otc')));
       }
       if (ref) {
-        this.lastScanResult = { source: 'reference', product: ref, localItem: null, substitutes: this.findSubstitutes(ref) };
+        const srcLabel = ref.src === 'OFF' || ref.src === 'OBF' || ref.src === 'OPF' ? 'verified_db'
+          : ref.src === 'INDIA_PHARMA' ? 'pharma_db' : 'reference';
+        this.lastScanResult = { source: srcLabel, product: ref, localItem: null, substitutes: this.findSubstitutes(ref), gs1: gs1.isGS1 ? gs1 : null };
         if (!opts.silent) {
           playBeep('ok');
-          this.toast(this.tr(`Found in master catalog: ${ref.name}`, `मास्टर कैटलॉग में मिला: ${ref.name}`), 'info');
+          this.toast(this.tr(`Found: ${ref.name}`, `मिला: ${ref.name}`), 'info');
         }
         if (opts.jumpTab && this.tab !== 'scan') this.tab = 'scan';
         this.render();
         return;
       }
 
+      // 2. Live Parallel Multi-API Lookup (Open Food Facts + Open Beauty Facts + Open Products Facts)
       if (/^\d{8,14}$/.test(q) && !this.state.ui.isOffline) {
-        try {
-          const res = await fetch(`https://world.openfoodfacts.org/api/v2/product/${q}.json`);
-          if (res.ok) {
+        if (!opts.silent) this.toast(this.tr(`Searching live global barcode databases for ${q}...`, `${q} के लिए लाइव बारकोड डेटाबेस खोज रहे हैं...`), 'info');
+        const hosts = [
+          ['OFF', `https://world.openfoodfacts.org/api/v2/product/${q}.json`],
+          ['OBF', `https://world.openbeautyfacts.org/api/v2/product/${q}.json`],
+          ['OPF', `https://world.openproductsfacts.org/api/v2/product/${q}.json`],
+        ];
+        const fetchHost = async ([tag, url]) => {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 5500);
+          try {
+            const res = await fetch(url, { signal: ctrl.signal });
+            clearTimeout(t);
+            if (!res.ok) throw new Error('404');
             const data = await res.json();
-            if (data && data.status === 1 && data.product) {
-              const p = data.product;
-              const external = {
-                barcode: q,
-                name: p.product_name || p.product_name_en || `Product ${q}`,
-                company: p.brands || 'Unknown Brand',
-                category: p.categories ? p.categories.split(',')[0] : 'FMCG / OTC',
-                salt: p.ingredients_text ? p.ingredients_text.slice(0, 120) : 'General Product (No Rx Salt)',
-                saltKey: '',
-                pack: p.quantity || '1 Unit',
-                mrp: 0,
-                gst: 18,
-                hsn: '21069099',
-                rx: 'OTC',
-                color: '#0284c7',
-                shape: 'box',
-                intro: 'Fetched live from Open Barcode Database. Set MRP and GST before billing.',
-                introHi: 'Open Barcode Database से लाइव प्राप्त जानकारी। बिक्री से पहले MRP और GST सेट करें।'
-              };
-              this.state.customCatalog.push(external);
-              this.save({ type: 'CATALOG_CACHED', summary: `Cached barcode: ${external.name}` });
-              this.lastScanResult = { source: 'online', product: external, localItem: null, substitutes: [] };
-              playBeep('ok');
-              if (opts.jumpTab && this.tab !== 'scan') this.tab = 'scan';
-              this.render();
-              return;
-            }
-          }
+            if (!data || data.status !== 1 || !data.product || !(data.product.product_name || data.product.product_name_en)) throw new Error('empty');
+            return { tag, p: data.product };
+          } catch (e) { clearTimeout(t); throw e; }
+        };
+        try {
+          const winner = await Promise.any(hosts.map(fetchHost));
+          const p = winner.p;
+          const external = {
+            barcode: q,
+            name: (p.product_name || p.product_name_en || `Product ${q}`).trim(),
+            company: (String(p.brands || '').split(',')[0].trim() || 'Unknown Brand'),
+            category: (String(p.categories || '').split(',')[0].trim() || (winner.tag === 'OBF' ? 'Personal Care' : 'FMCG / OTC')),
+            salt: p.ingredients_text ? String(p.ingredients_text).replace(/\n/g, ' ').slice(0, 140) : 'General OTC / Consumer Product',
+            saltKey: '',
+            pack: p.quantity || '1 Unit',
+            mrp: 0,
+            gst: winner.tag === 'OFF' ? 12 : 18,
+            hsn: winner.tag === 'OBF' ? '33049990' : (winner.tag === 'OPF' ? '38089400' : '21069099'),
+            rx: 'OTC',
+            color: winner.tag === 'OPF' ? '#059669' : '#0284c7',
+            shape: 'box',
+            img: p.image_front_small_url || p.image_front_url || '',
+            src: winner.tag,
+            intro: `Live match from ${winner.tag} Open Barcode Database. Set shop MRP & stock to start billing.`,
+            introHi: `${winner.tag} लाइव बारकोड डेटाबेस से प्राप्त। बिलिंग के लिए दुकान का MRP और स्टॉक सेट करें।`
+          };
+          if (!this.state.customCatalog) this.state.customCatalog = [];
+          this.state.customCatalog.unshift(external);
+          this.save({ type: 'CATALOG_CACHED', summary: `Cached live (${winner.tag}): ${external.name}` });
+          this.lastScanResult = { source: 'online', product: external, localItem: null, substitutes: [], gs1: gs1.isGS1 ? gs1 : null };
+          playBeep('ok');
+          if (opts.jumpTab && this.tab !== 'scan') this.tab = 'scan';
+          this.render();
+          return;
         } catch {}
       }
 
-      this.lastScanResult = { source: 'not_found', product: null, query: q, localItem: null, substitutes: [] };
+      // 3. Not found anywhere -> show smart "Link Barcode to Medicine OR Add New Product" card!
+      this.lastScanResult = { source: 'not_found', product: null, query: q, localItem: null, substitutes: [], gs1: gs1.isGS1 ? gs1 : null };
       if (!opts.silent) {
         playBeep('err');
-        this.toast(this.tr(`Barcode "${q}" not found — add it once`, `बारकोड "${q}" नहीं मिला — तुरंत जोड़ें`), 'warn');
+        this.toast(this.tr(`Barcode "${q}" not linked yet — link to a medicine or save once!`, `बारकोड "${q}" लिंक नहीं है — दवा से जोड़ें या एक बार सेव करें!`), 'warn');
       }
       if (opts.jumpTab && this.tab !== 'scan') this.tab = 'scan';
       this.render();
+    },
+
+    linkBarcodeToMedicine(barcode, medName) {
+      if (!barcode || !medName) return;
+      if (!this.state.barcodeAliases) this.state.barcodeAliases = {};
+      this.state.barcodeAliases[barcode] = medName;
+      // Also attach directly onto local inventory item if already stocked
+      const local = this.state.inventory.find(i => i.name.toLowerCase() === medName.toLowerCase());
+      if (local && !local.barcode) local.barcode = barcode;
+      // Also cache a linked entry in customCatalog from India Pharma catalog so lookup works offline instantly
+      const ref = [...this.getIndiaPharma(), ...MASTER_CATALOG].find(i => i.name.toLowerCase() === medName.toLowerCase());
+      if (ref) {
+        if (!this.state.customCatalog) this.state.customCatalog = [];
+        this.state.customCatalog.unshift({ ...ref, barcode });
+      }
+      this.save({ type: 'BARCODE_LINKED', summary: `Linked ${barcode} → ${medName}` });
+      playBeep('ok');
+      this.toast(this.tr(`Linked permanently: ${barcode} → ${medName}`, `हमेशा के लिए लिंक हुआ: ${barcode} → ${medName}`), 'ok');
+      this.lookupBarcode(barcode, { silent: true, jumpTab: false });
+    },
+
+    filterLinkCandidates(q) {
+      const box = document.getElementById('link-med-results');
+      if (!box) return;
+      const bc = box.getAttribute('data-bc') || '';
+      const s = String(q || '').trim().toLowerCase();
+      const pool = [...this.state.inventory, ...this.getIndiaPharma()];
+      const seen = new Set();
+      const hits = pool.filter(i => {
+        const k = i.name.toLowerCase();
+        if (seen.has(k)) return false;
+        if (!s) return seen.add(k), true;
+        const ok = k.includes(s) || (i.salt || '').toLowerCase().includes(s) || (i.company || '').toLowerCase().includes(s);
+        if (ok) seen.add(k);
+        return ok;
+      }).slice(0, 8);
+      box.innerHTML = hits.map(m => `
+        <div class="flex items-center justify-between gap-2 py-2 border-b border-[var(--card-border)] text-xs">
+          <div class="min-w-0">
+            <div class="font-bold truncate">${esc(m.name)}</div>
+            <div class="text-[11px] text-[var(--muted-foreground)] truncate">${esc(m.salt || '')} • ${esc(m.company)} • MRP ${fmtINR(m.mrp)}</div>
+          </div>
+          <button onclick="app.linkBarcodeToMedicine('${esc(bc)}', '${esc(m.name).replace(/'/g, "\\'")}')" class="md-btn md-btn-primary !py-1 !px-2.5 text-[11px] shrink-0">${this.tr('Link', 'लिंक')}</button>
+        </div>
+      `).join('') || `<div class="text-xs text-[var(--muted-foreground)] py-3 text-center">${this.tr('No catalog match — click + Save New Product below.', 'कोई मैच नहीं — नीचे + नया प्रोडक्ट सेव करें।')}</div>`;
     },
 
     clearCameraNotice() {
@@ -1004,7 +1136,7 @@
           video.srcObject = this.cameraStream;
           await video.play();
           if ('BarcodeDetector' in window) {
-            const detector = new BarcodeDetector({ formats: ['ean_13','ean_8','code_128','code_39','qr_code','upc_a','upc_e','itf'] });
+            const detector = new BarcodeDetector({ formats: ['ean_13','ean_8','code_128','code_39','qr_code','data_matrix','upc_a','upc_e','itf'] });
             const loop = async () => {
               if (!this.scannerActive) return;
               try {
@@ -1059,7 +1191,7 @@
       }
       try {
         const bitmap = await createImageBitmap(file);
-        const detector = new BarcodeDetector({ formats: ['ean_13','ean_8','code_128','code_39','qr_code','upc_a','upc_e','itf'] });
+        const detector = new BarcodeDetector({ formats: ['ean_13','ean_8','code_128','code_39','qr_code','data_matrix','upc_a','upc_e','itf'] });
         const codes = await detector.detect(bitmap);
         if (bitmap.close) bitmap.close();
         if (codes && codes.length > 0 && codes[0].rawValue) {
@@ -1499,26 +1631,44 @@
     // =========================================================================
     viewScan() {
       const r = this.lastScanResult;
+      const dbStats = this.getDatabaseStats();
       const sampleScans = [
-        { code: '8901148201014', label: this.tr('Dolo 650 (In Stock)', 'Dolo 650 (स्टॉक में)') },
-        { code: '8901571010123', label: this.tr('Calpol 650 (Compare)', 'Calpol 650 (तुलना)') },
-        { code: '8901571022041', label: 'Augmentin 625' },
-        { code: '8901148901234', label: this.tr('Montair LC (Catalog)', 'Montair LC (कैटलॉग)') },
-        { code: '8901233001059', label: 'Pan-D' },
-        { code: '8901396112013', label: 'Dettol 250ml (FMCG)' },
-        { code: '8901030709012', label: 'Baby Dove Lotion' },
+        { code: '8901531300305', label: this.tr('Boroline (Real Barcode)', 'Boroline (असली बारकोड)') },
+        { code: '8901396350200', label: this.tr('Dettol Liquid (Real)', 'Dettol Liquid (असली)') },
+        { code: '8904352004049', label: this.tr('Biotique Face Wash', 'Biotique Face Wash') },
+        { code: '8901088150095', label: 'Parachute Oil' },
+        { code: '8901148201014', label: 'Dolo 650 (Salt Compare)' },
+        { code: 'Zerodol-SP', label: 'Zerodol-SP (Pharma DB)' },
+        { code: 'Telma 40', label: 'Telma 40 (BP Salt)' },
       ];
 
       let resultHTML = '';
       if (r && r.source === 'not_found') {
-        resultHTML = `<div class="card p-6 text-center space-y-3">
-          <div class="text-sm font-bold">${this.tr('Barcode', 'बारकोड')} "<span class="font-mono">${esc(r.query)}</span>" ${this.tr('not found in database', 'डेटाबेस में नहीं मिला')}</div>
-          <p class="text-xs text-[var(--muted-foreground)] max-w-md mx-auto">
-            ${this.tr('Save this unlisted or offline barcode once — next scan opens instantaneously in', 'इसे बस एक बार सेव कर दें — अगली बार स्कैन करते ही खुल जाएगा')} <span class="font-mono">&lt;5ms</span>.
-          </p>
-          <div class="flex flex-wrap justify-center gap-2">
-            <button onclick="app.openAddProductModal('${esc(r.query)}')" class="md-btn md-btn-primary">${this.tr('+ Save New Product', '+ यह नया प्रोडक्ट सेव करें')}</button>
-            <button onclick="app.lookupBarcode('8901148201014')" class="md-btn md-btn-secondary">${this.tr('View Dolo 650 Demo', 'Dolo 650 डेमो देखें')}</button>
+        const defaultHits = this.getIndiaPharma().slice(0, 6);
+        resultHTML = `<div class="card p-4 sm:p-5 space-y-3">
+          <div class="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <div class="text-sm font-bold">${this.tr('Link Barcode', 'बारकोड लिंक करें')}: <span class="font-mono">${esc(r.query)}</span></div>
+              <p class="text-xs text-[var(--muted-foreground)] mt-0.5">${this.tr(
+                'This strip barcode is not yet linked. Pick a medicine from the 122-brand Indian Pharma DB below to link it forever (offline <5ms!), or save a brand-new item.',
+                'यह बारकोड अभी लिंक नहीं है। नीचे 122-ब्रांड इंडियन फ़ार्मा डेटाबेस से दवा चुनकर हमेशा के लिए लिंक करें, या नया प्रोडक्ट सेव करें।'
+              )}</p>
+            </div>
+            <button onclick="app.openAddProductModal('${esc(r.query)}')" class="md-btn md-btn-primary !py-1.5 !px-3 text-xs">${this.tr('+ Save New Product', '+ नया प्रोडक्ट सेव')}</button>
+          </div>
+          ${r.gs1 ? `<div class="badge badge-info">GS1 DataMatrix Detected • Exp: ${esc(r.gs1.exp || '-')} • Batch: ${esc(r.gs1.batch || '-')}</div>` : ''}
+          <input class="md-input" placeholder="${this.tr('Type medicine name, salt, or company (e.g. dolo, pan-d, zerodol, telma)...', 'दवा का नाम, सॉल्ट या कंपनी लिखें (जैसे dolo, pan-d, zerodol)...')}"
+            oninput="app.filterLinkCandidates(this.value)" />
+          <div id="link-med-results" data-bc="${esc(r.query)}" class="max-h-64 overflow-y-auto">
+            ${defaultHits.map(m => `
+              <div class="flex items-center justify-between gap-2 py-2 border-b border-[var(--card-border)] text-xs">
+                <div class="min-w-0">
+                  <div class="font-bold truncate">${esc(m.name)}</div>
+                  <div class="text-[11px] text-[var(--muted-foreground)] truncate">${esc(m.salt)} • ${esc(m.company)} • MRP ${fmtINR(m.mrp)}</div>
+                </div>
+                <button onclick="app.linkBarcodeToMedicine('${esc(r.query)}', '${esc(m.name).replace(/'/g, "\\'")}')" class="md-btn md-btn-primary !py-1 !px-2.5 text-[11px] shrink-0">${this.tr('Link', 'लिंक')}</button>
+              </div>
+            `).join('')}
           </div>
         </div>`;
       } else if (r && r.product) {
@@ -1535,7 +1685,7 @@
           <div class="card p-4 sm:p-5">
             <div class="flex flex-col sm:flex-row gap-4">
               <div class="shrink-0 flex sm:flex-col items-center gap-2">
-                ${productArtworkSVG(p, 92)}
+                ${renderProductMedia(p, 92)}
                 <span class="badge ${local ? (qty > 0 ? 'badge-ok' : 'badge-err') : 'badge-info'}">
                   ${local ? (qty > 0 ? `${this.tr('Stock', 'स्टॉक')}: ${qty}` : this.tr('Out of Stock', 'आउट ऑफ़ स्टॉक')) : this.tr('Catalog (Not Stocked)', 'कैटलॉग (स्टॉक में नहीं)')}
                 </span>
@@ -1548,7 +1698,7 @@
                       <span class="badge badge-neutral">${esc(p.category || 'Medicine')}</span>
                       <span class="badge ${p.rx === 'H1' ? 'badge-err' : p.rx === 'H' ? 'badge-warn' : 'badge-ok'}">Schedule ${esc(p.rx || 'OTC')}</span>
                       <span class="badge ${r.source === 'local' ? 'badge-ok' : r.source === 'online' ? 'badge-info' : 'badge-neutral'}">
-                        ${r.source === 'local' ? this.tr('Local Stock (<5ms)', 'लोकल स्टॉक (<5ms)') : r.source === 'online' ? 'Live Open DB' : this.tr('Master Catalog (Offline)', 'मास्टर कैटलॉग (ऑफ़लाइन)')}
+                        ${r.source === 'local' ? this.tr('Local Stock (<5ms)', 'लोकल स्टॉक (<5ms)') : r.source === 'online' ? this.tr('Live Open DB (Cached)', 'लाइव ओपन DB (कैश)') : r.source === 'verified_db' ? this.tr('Verified Barcode DB', 'सत्यापित बारकोड DB') : r.source === 'pharma_db' ? this.tr('Indian Pharma DB', 'इंडियन फ़ार्मा DB') : this.tr('Master Catalog (Offline)', 'मास्टर कैटलॉग (ऑफ़लाइन)')}
                       </span>
                     </div>
                     <h2 class="text-lg sm:text-xl font-bold leading-snug">${esc(p.name)}</h2>
@@ -1707,11 +1857,15 @@
               </button>
             `).join('')}
           </div>
-          <div class="text-[11px] text-[var(--muted-foreground)]">
-            ${this.tr(
-              'Scan with a USB barcode gun anywhere in the app (auto-capture is ON). Offline mode searches local stock + master pharma catalog instantly; online mode queries Open Barcode DB for unlisted FMCG items.',
-              'USB बारकोड गन से कहीं भी स्कैन करें (ऑटो-डिटेक्ट चालू है)। ऑफ़लाइन में लोकल स्टॉक + मास्टर फ़ार्मा कैटलॉग तुरंत खुलता है; ऑनलाइन होने पर अनलिस्टेड FMCG के लिए Open Barcode DB से ऑटो-सर्च होता है।'
-            )}
+          <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--card-border)] text-[11px]">
+            <div class="flex flex-wrap items-center gap-1.5 text-[var(--muted-foreground)]">
+              <span class="badge badge-ok">Offline DB Ready</span>
+              <span><b>${dbStats.stocked}</b> ${this.tr('Stocked', 'स्टॉक')} • <b>${dbStats.realBarcodes}</b> ${this.tr('Real Barcodes', 'असली बारकोड')} • <b>${dbStats.pharmaBrands}</b> ${this.tr('Pharma Brands', 'फ़ार्मा ब्रांड')} • 3 ${this.tr('Live APIs', 'लाइव API')}</span>
+            </div>
+            <div class="flex gap-1.5">
+              <button onclick="app.openCatalogBrowser()" class="md-btn md-btn-secondary !py-1 !px-2.5 text-[11px]">${this.tr('Browse Database', 'डेटाबेस देखें')}</button>
+              <button onclick="app.openCSVImportModal()" class="md-btn md-btn-secondary !py-1 !px-2.5 text-[11px]">${this.tr('Import CSV', 'CSV इम्पोर्ट')}</button>
+            </div>
           </div>
         </div>
 
@@ -1973,10 +2127,15 @@
     // VIEW 4: PURCHASE ENTRY
     // =========================================================================
     addBarcodeToPurchase(rawCode) {
-      const q = String(rawCode || '').trim();
+      const gs1 = parseGS1Code(rawCode);
+      const q = gs1.barcode;
       if (!q) return false;
+      const aliasTarget = (this.state.barcodeAliases || {})[q];
+      const pool = [...this.state.inventory, ...(this.state.customCatalog||[]), ...this.getRealBarcodes(), ...this.getIndiaPharma(), ...MASTER_CATALOG];
       const ref = this.findLocalByCodeOrName(q)
-        || [...this.state.customCatalog, ...MASTER_CATALOG].find(x => x.barcode === q || x.name.toLowerCase().includes(q.toLowerCase()));
+        || (aliasTarget ? pool.find(x => x.name.toLowerCase() === aliasTarget.toLowerCase()) : null)
+        || pool.find(x => (x.barcode && x.barcode === q) || x.name.toLowerCase() === q.toLowerCase())
+        || pool.find(x => x.name.toLowerCase().includes(q.toLowerCase()));
       if (!ref) {
         this.openAddProductModal(q);
         return false;
@@ -1996,8 +2155,8 @@
         shape: ref.shape || 'strip',
         intro: ref.intro || '',
         introHi: ref.introHi || '',
-        batch: 'B' + Math.floor(100 + Math.random() * 900),
-        exp: addMonthsYM(12),
+        batch: gs1.batch || ('B' + Math.floor(100 + Math.random() * 900)),
+        exp: gs1.exp || addMonthsYM(12),
         qty: 10,
         free: 0,
         ptr: Number(((ref.mrp || 100) * 0.68).toFixed(2)),
@@ -2173,6 +2332,8 @@
             <input class="md-input" placeholder="${this.tr('Search by name, company, salt, or barcode...', 'नाम, कंपनी, सॉल्ट या बारकोड से खोजें...')}" value="${esc(this.stockSearch)}" oninput="app.stockSearch=this.value; app.render();" />
             <div class="flex gap-2 shrink-0">
               <button onclick="app.openAddProductModal('')" class="md-btn md-btn-primary">${this.tr('+ New Product', '+ नई दवा')}</button>
+              <button onclick="app.openCatalogBrowser()" class="md-btn md-btn-secondary">${this.tr('DB', 'DB')}</button>
+              <button onclick="app.openCSVImportModal()" class="md-btn md-btn-secondary">${this.tr('Import', 'इम्पोर्ट')}</button>
               <button onclick="app.exportStockCSV()" class="md-btn md-btn-secondary">CSV</button>
             </div>
           </div>
@@ -2237,7 +2398,7 @@
     },
 
     quickAddFromMaster(barcode) {
-      const ref = [...MASTER_CATALOG, ...this.state.customCatalog].find(m => m.barcode === barcode);
+      const ref = [...(this.state.customCatalog||[]), ...this.getRealBarcodes(), ...this.getIndiaPharma(), ...MASTER_CATALOG].find(m => (m.barcode && m.barcode === barcode) || m.name === barcode);
       if (!ref) return;
       if (this.state.inventory.find(i => i.barcode === barcode)) {
         this.toast(this.tr('This product is already in stock.', 'यह प्रोडक्ट पहले से स्टॉक में है।'), 'info');
@@ -2672,7 +2833,170 @@
         : `*${this.state.store.name}*\nBill: ${b.id} (${b.date})\nCustomer: ${b.customerName}\n\n${lines}\n\n*Total: ${fmtINR(b.total)}*\nPaid: ${fmtINR(b.paid)}${b.total-b.paid>0?` | Due: ${fmtINR(b.total-b.paid)}`:''}\nThank you!`;
       if (navigator.clipboard?.writeText) navigator.clipboard.writeText(txt).catch(()=>{});
       this.toast(this.tr('WhatsApp bill copied!', 'WhatsApp बिल टेक्स्ट कॉपी हो गया!'), 'ok');
-    }
+    },
+
+    openCatalogBrowser(filter = 'real', query = '') {
+      const real = this.getRealBarcodes();
+      const pharma = this.getIndiaPharma();
+      const renderRows = (f, q) => {
+        const s = String(q || '').trim().toLowerCase();
+        const src = f === 'pharma' ? pharma : real;
+        const rows = src.filter(x => !s || x.name.toLowerCase().includes(s) || (x.barcode||'').includes(s) || (x.company||'').toLowerCase().includes(s) || (x.salt||'').toLowerCase().includes(s)).slice(0, 60);
+        return rows.map(x => `
+          <div class="flex items-center justify-between gap-2.5 py-2 border-b border-[var(--card-border)] text-xs">
+            ${renderProductMedia(x, 42)}
+            <div class="min-w-0 flex-1">
+              <div class="font-bold truncate">${esc(x.name)}</div>
+              <div class="text-[11px] text-[var(--muted-foreground)] truncate">${esc(x.company)} ${x.barcode ? '• <span class="font-mono">' + esc(x.barcode) + '</span>' : '• ' + esc(x.salt)}</div>
+            </div>
+            <div class="flex gap-1 shrink-0">
+              <button onclick="app.closeModal(); app.lookupBarcode('${esc(x.barcode || x.name).replace(/'/g, "\\'")}')" class="md-btn md-btn-secondary !py-1 !px-2 text-[11px]">${this.tr('View', 'देखें')}</button>
+              <button onclick="app.quickAddFromMaster('${esc(x.barcode || x.name).replace(/'/g, "\\'")}'); app.closeModal();" class="md-btn md-btn-primary !py-1 !px-2 text-[11px]">${this.tr('+ Add', '+ जोड़ें')}</button>
+            </div>
+          </div>
+        `).join('') || `<div class="py-8 text-center text-xs text-[var(--muted-foreground)]">${this.tr('No matches found.', 'कोई मैच नहीं मिला।')}</div>`;
+      };
+      this.openModal(this.tr('Preloaded Offline Database', 'ऑफ़लाइन मास्टर डेटाबेस'), `
+        <div class="space-y-3">
+          <div class="flex gap-1.5">
+            <button id="db-tab-real" onclick="app._dbTab='real'; app._refreshDbModal();" class="md-btn md-btn-primary !py-1.5 !px-3 text-xs">${this.tr(`Real Barcodes (${real.length})`, `असली बारकोड (${real.length})`)}</button>
+            <button id="db-tab-pharma" onclick="app._dbTab='pharma'; app._refreshDbModal();" class="md-btn md-btn-secondary !py-1.5 !px-3 text-xs">${this.tr(`Indian Pharma (${pharma.length})`, `इंडियन फ़ार्मा (${pharma.length})`)}</button>
+          </div>
+          <input id="db-search-inp" class="md-input" placeholder="${this.tr('Search brand, barcode, company, or salt...', 'ब्रांड, बारकोड, कंपनी या सॉल्ट खोजें...')}" oninput="app._refreshDbModal()" />
+          <div id="db-browser-list" class="max-h-96 overflow-y-auto">${renderRows(filter, query)}</div>
+          <div class="text-[11px] text-[var(--muted-foreground)]">${this.tr('Showing top 60 matches — type to filter across all items instantly.', 'एक बार में शीर्ष 60 परिणाम दिख रहे हैं — फ़िल्टर करने के लिए नाम या बारकोड लिखें।')}</div>
+        </div>
+      `);
+      this._dbTab = filter;
+      this._refreshDbModal = () => {
+        const q = document.getElementById('db-search-inp')?.value || '';
+        const listEl = document.getElementById('db-browser-list');
+        if (listEl) listEl.innerHTML = renderRows(this._dbTab, q);
+        const t1 = document.getElementById('db-tab-real');
+        const t2 = document.getElementById('db-tab-pharma');
+        if (t1 && t2) {
+          t1.className = 'md-btn !py-1.5 !px-3 text-xs ' + (this._dbTab === 'real' ? 'md-btn-primary' : 'md-btn-secondary');
+          t2.className = 'md-btn !py-1.5 !px-3 text-xs ' + (this._dbTab === 'pharma' ? 'md-btn-primary' : 'md-btn-secondary');
+        }
+      };
+    },
+
+    downloadSampleCSV() {
+      const csv = [
+        'barcode,name,company,salt,pack,mrp,ptr,gst,batch,exp,qty,rack',
+        '8901234567890,Sample Paracetamol 650,Micro Labs,Paracetamol (650mg),15 Tabs,33.8,22.5,12,B101,2027-08,20,A-1',
+        '8901234567891,Sample Vitamin C 500,Abbott,Ascorbic Acid (500mg),15 Tabs,28.0,19.0,12,B202,2027-10,15,E-1'
+      ].join('\n');
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
+      a.download = 'medidesk-import-template.csv';
+      a.click();
+      this.toast(this.tr('Sample CSV template downloaded!', 'सैंपल CSV टेम्पलेट डाउनलोड हुआ!'), 'ok');
+    },
+
+    openCSVImportModal() {
+      this.openModal(this.tr('Bulk CSV Database Import', 'CSV बल्क डेटाबेस इम्पोर्ट'), `
+        <div class="space-y-3 text-xs">
+          <p class="text-[var(--muted-foreground)] leading-relaxed">${this.tr(
+            'Upload any distributor or Marg/ERP CSV export containing your medicine barcodes, names, salts, MRP, PTR, batches, and stock. Existing barcodes are updated; new ones are added permanently offline.',
+            'अपने डिस्ट्रीब्यूटर या Marg/ERP का कोई भी CSV अपलोड करें (बारकोड, नाम, सॉल्ट, MRP, PTR, बैच, स्टॉक)। नए प्रोडक्ट ऑफ़लाइन डेटाबेस में हमेशा के लिए जुड़ जाएँगे।'
+          )}</p>
+          <div class="p-2.5 rounded-lg font-mono text-[11px] overflow-x-auto" style="background: var(--content);">barcode,name,company,salt,pack,mrp,ptr,gst,batch,exp,qty,rack</div>
+          <div class="flex flex-wrap gap-2">
+            <label class="md-btn md-btn-primary cursor-pointer">
+              ${this.tr('Choose CSV File to Import', 'CSV फ़ाइल चुनें')}
+              <input type="file" accept=".csv,text/csv" class="hidden" onchange="app.importProductsCSV(this)" />
+            </label>
+            <button onclick="app.downloadSampleCSV()" class="md-btn md-btn-secondary">${this.tr('Download Sample Template', 'सैंपल टेम्पलेट डाउनलोड')}</button>
+          </div>
+          <div id="csv-import-result" class="text-xs"></div>
+        </div>
+      `);
+    },
+
+    importProductsCSV(inputEl) {
+      const file = inputEl?.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const lines = String(reader.result || '').split(/\r?\n/).filter(l => l.trim());
+          if (lines.length < 2) throw new Error('Empty CSV');
+          const parseLine = (line) => {
+            const out = []; let cur = ''; let q = false;
+            for (let i = 0; i < line.length; i++) {
+              const ch = line[i];
+              if (ch === '"') { if (q && line[i+1] === '"') { cur += '"'; i++; } else q = !q; }
+              else if (ch === ',' && !q) { out.push(cur.trim()); cur = ''; }
+              else cur += ch;
+            }
+            out.push(cur.trim());
+            return out;
+          };
+          const headers = parseLine(lines[0]).map(h => h.toLowerCase());
+          const idx = (names) => headers.findIndex(h => names.some(n => h.includes(n)));
+          const iBc = idx(['barcode','ean','gtin','upc','code']);
+          const iName = idx(['name','product','item','medicine','brand']);
+          const iCo = idx(['company','mfg','manufacturer']);
+          const iSalt = idx(['salt','composition','generic']);
+          const iPack = idx(['pack','unit','size']);
+          const iMrp = idx(['mrp','price']);
+          const iPtr = idx(['ptr','cost','rate','purchase']);
+          const iGst = idx(['gst','tax']);
+          const iBatch = idx(['batch','lot']);
+          const iExp = idx(['exp']);
+          const iQty = idx(['qty','stock','quantity']);
+          const iRack = idx(['rack','shelf']);
+
+          if (iName < 0) throw new Error('Missing name/product column');
+          let added = 0, updated = 0;
+          for (let r = 1; r < lines.length; r++) {
+            const cols = parseLine(lines[r]);
+            const name = (cols[iName] || '').trim();
+            if (!name) continue;
+            const barcode = iBc >= 0 ? (cols[iBc] || '').trim() : '';
+            const salt = iSalt >= 0 ? (cols[iSalt] || '').trim() : '';
+            const mrp = iMrp >= 0 ? Number(cols[iMrp] || 0) : 0;
+            const ptr = iPtr >= 0 ? Number(cols[iPtr] || 0) : Number((mrp * 0.68).toFixed(2));
+            const qty = iQty >= 0 ? Number(cols[iQty] || 0) : 0;
+            const batch = iBatch >= 0 && cols[iBatch] ? cols[iBatch] : 'CSV01';
+            const exp = iExp >= 0 && cols[iExp] ? cols[iExp].slice(0, 7) : addMonthsYM(12);
+            const existing = this.state.inventory.find(x => (barcode && x.barcode === barcode) || x.name.toLowerCase() === name.toLowerCase());
+            if (existing) {
+              if (barcode) existing.barcode = barcode;
+              if (mrp > 0) existing.mrp = mrp;
+              if (salt) { existing.salt = salt; existing.saltKey = normSalt(salt); }
+              existing.batches.push({ batch, exp, qty, ptr, mrp: mrp || existing.mrp });
+              updated++;
+            } else {
+              this.state.inventory.unshift({
+                id: uid('P'), barcode, name,
+                company: (iCo >= 0 && cols[iCo]) || 'Distributor',
+                category: 'Imported',
+                salt: salt || 'General Product',
+                saltKey: normSalt(salt),
+                pack: (iPack >= 0 && cols[iPack]) || '1 Unit',
+                mrp, gst: iGst >= 0 ? Number(cols[iGst] || 12) : 12,
+                hsn: '30049099', rx: 'OTC', color: '#0284c7', shape: 'strip',
+                rack: (iRack >= 0 && cols[iRack]) || 'IMP', minStock: 5,
+                intro: 'Imported via bulk CSV database.',
+                batches: [{ batch, exp, qty, ptr, mrp }]
+              });
+              added++;
+            }
+          }
+          this.save({ type: 'CSV_IMPORTED', summary: `CSV Import: ${added} added, ${updated} updated` });
+          this.render();
+          const resEl = document.getElementById('csv-import-result');
+          if (resEl) resEl.innerHTML = `<div class="badge badge-ok">Imported ${added} new + updated ${updated} items!</div>`;
+          this.toast(this.tr(`CSV imported: ${added} added, ${updated} updated`, `CSV इम्पोर्ट: ${added} नए, ${updated} अपडेट`), 'ok');
+        } catch (err) {
+          this.toast(this.tr(`CSV import failed: ${err.message}`, `CSV इम्पोर्ट विफल: ${err.message}`), 'err');
+        }
+      };
+      reader.readAsText(file);
+    },
+
   };
 
   window.addEventListener('DOMContentLoaded', () => app.init());

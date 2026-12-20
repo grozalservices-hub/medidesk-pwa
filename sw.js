@@ -1,5 +1,5 @@
-const CACHE_NAME = 'medidesk-offline-v1';
-const APP_SHELL = ['./', './index.html', './manifest.json', './tailwindcss.min.js'];
+const CACHE_NAME = 'medidesk-offline-v2';
+const APP_SHELL = ['./', './index.html', './manifest.json', './tailwindcss.min.js', './catalog_india.js'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
