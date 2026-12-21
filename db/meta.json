@@ -1,6 +1,6 @@
 {
-  "version": "2026-12-21",
-  "totalBarcodes": 22903,
+  "version": "2026-12-21b",
+  "totalBarcodes": 39661,
   "photoBarcodes": 309,
   "totalMedicines": 252447,
   "enrichedMedicines": 12037,
@@ -15,8 +15,18 @@
       "rows": 22585
     },
     {
-      "name": "Open Beauty / Products / Food Facts (photo-verified)",
-      "rows": 309
+      "name": "Open Beauty Facts (Cosmetics/Personal Care, ODbL)",
+      "release": "2026-12-21",
+      "rows": 14890
+    },
+    {
+      "name": "Open Products Facts (FMCG/Household, ODbL)",
+      "release": "2026-12-21",
+      "rows": 2161
+    },
+    {
+      "name": "Open Food Facts photo-verified",
+      "rows": 25
     },
     {
       "name": "Indian Medicine Dataset (public GitHub CSV)",
@@ -27,5 +37,18 @@
       "rows": 12037
     }
   ],
-  "note": "Reference MRPs & community entries should be verified against physical pack before billing."
+  "note": "Reference MRPs & community entries should be verified against physical pack before billing.",
+  "indian890Barcodes": 20721,
+  "barcodeSources": {
+    "PS": 22585,
+    "OBF": 14890,
+    "OPF": 2161,
+    "OFF": 25
+  },
+  "globalDumpStats": {
+    "openBeautyFactsTotal": 84122,
+    "openProductsFactsTotal": 52208,
+    "obfAdded": 14646,
+    "opfAdded": 2112
+  }
 }

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'medidesk-offline-v3';
+const CACHE_NAME = 'medidesk-offline-v4';
 const APP_SHELL = ['./', './index.html', './manifest.json', './tailwindcss.min.js', './catalog_india.js', './db/meta.json'];
 
 self.addEventListener('install', (event) => {
