@@ -202,7 +202,7 @@
         </div>
         <div class="min-w-0">
           <div class="font-bold text-sm tracking-tight leading-tight truncate">MediDesk</div>
-          <div id="sb-store-name" class="text-xs text-[var(--muted-foreground)] truncate">Shree Ganesh Medical Store</div>
+          <div id="sb-store-name" class="text-xs text-[var(--muted-foreground)] truncate cursor-pointer hover:underline" onclick="app.openStoreProfileModal()" title="Edit store profile">My Medical Store</div>
         </div>
       </div>
 
@@ -263,7 +263,7 @@
   </div>
 
   <!-- Toast Stack -->
-  <div id="toast-container" class="fixed top-14 left-3 right-3 lg:top-auto lg:left-auto lg:bottom-5 lg:right-5 z-50 flex flex-col gap-2 lg:max-w-xs pointer-events-none"></div>
+  <div id="toast-container" class="fixed bottom-16 left-3 right-3 lg:bottom-5 lg:left-auto lg:right-5 z-50 flex flex-col gap-1.5 lg:max-w-xs pointer-events-none"></div>
 
   <!-- Modal Root -->
   <div id="modal-root" class="hidden fixed inset-0 z-40 flex items-end sm:items-center justify-center p-0 sm:p-4" style="background: rgba(0,0,0,0.52);">
@@ -286,8 +286,8 @@
   // Cloud Sync Architecture: Outbox queue ready for Firebase Firestore
   // =========================================================================
 
-  const STORAGE_KEY = 'medidesk_state_v2';
-  const IDB_NAME = 'medidesk_pharmacy_db_v2';
+  const STORAGE_KEY = 'medidesk_state_v3';
+  const IDB_NAME = 'medidesk_pharmacy_db_v3';
   const IDB_STORE = 'state_kv';
 
   const TODAY_ISO = () => new Date().toISOString().slice(0, 10);
@@ -495,6 +495,36 @@
 
   // ---------------- Initial Seed State (English Default) ----------------
   function createDefaultState() {
+    return {
+      store: {
+        name: 'My Medical Store',
+        owner: '',
+        phone: '',
+        dl: '',
+        gstin: '',
+        address: ''
+      },
+      ui: {
+        lang: 'en',
+        sound: true,
+        isOffline: false,
+      },
+      lastSyncedAt: null,
+      inventory: [],
+      customers: [],
+      suppliers: [],
+      sales: [],
+      purchases: [],
+      payments: [],
+      customCatalog: [],
+      barcodeAliases: {},
+      syncQueue: [],
+      syncLog: [],
+      seq: { sale: 1001, purchase: 101 }
+    };
+  }
+
+  function createDemoState() {
     const p = (id, ref, rack, minStock, batches) => ({
       ...ref, id, rack, minStock, batches
     });
@@ -794,13 +824,28 @@
     normSaltKey(s) {
       return String(s || '').toLowerCase().replace(/[^a-z0-9+]/g, ' ').replace(/\s+/g, ' ').trim();
     },
+    gs1Prefixes: null,
     async loadMeta() {
-      if (this.meta) return this.meta;
-      try {
-        const res = await fetch('./db/meta.json');
-        if (res.ok) this.meta = await res.json();
-      } catch {}
+      if (!this.meta) {
+        try {
+          const res = await fetch('./db/meta.json');
+          if (res.ok) this.meta = await res.json();
+        } catch {}
+      }
+      if (!this.gs1Prefixes) {
+        try {
+          const r2 = await fetch('./db/gs1_prefixes.json');
+          if (r2.ok) this.gs1Prefixes = await r2.json();
+        } catch {}
+      }
       return this.meta;
+    },
+    detectCompany(code) {
+      const c = String(code || '').trim();
+      if (!this.gs1Prefixes || !c.startsWith('890') || c.length < 7) return null;
+      const hit = this.gs1Prefixes[c.slice(0, 7)];
+      if (!hit) return null;
+      return { prefix: c.slice(0, 7), brand: hit[0], count: hit[1] };
     },
     async fetchJsonCached(url, map) {
       if (map.has(url)) return map.get(url);
@@ -955,7 +1000,7 @@
     saleCart: [],
     saleMeta: { customerId: '', paymentMode: 'cash', discount: 0, paidInput: '' },
     purchaseCart: [],
-    purchaseMeta: { supplierId: 'SUP-1', invoiceNo: '', date: TODAY_ISO(), paymentMode: 'credit', paidInput: '' },
+    purchaseMeta: { supplierId: '', invoiceNo: '', date: TODAY_ISO(), paymentMode: 'credit', paidInput: '' },
 
     usbBuf: '',
     usbLastTime: 0,
@@ -996,7 +1041,6 @@
       });
 
       ShardDB.loadMeta().then(() => { if (this.tab === 'scan' || this.tab === 'home') this.render(); });
-      this.lookupBarcode('8901148201014', { silent: true, jumpTab: false });
       this.render();
     },
 
@@ -1206,6 +1250,7 @@
         }
         if (opts.jumpTab && this.tab !== 'scan') this.tab = 'scan';
         this.render();
+        if (!opts.silent) this.scrollToScanResult();
         return;
       }
 
@@ -1274,7 +1319,7 @@
 
       // 2. Live Parallel Multi-API Lookup (Open Food Facts + Open Beauty Facts + Open Products Facts)
       if (/^\d{8,14}$/.test(q) && !this.state.ui.isOffline) {
-        if (!opts.silent) this.toast(this.tr(`Searching live global barcode databases for ${q}...`, `${q} के लिए लाइव बारकोड डेटाबेस खोज रहे हैं...`), 'info');
+        // Quiet parallel live lookup (no obstructing toast)
         const hosts = [
           ['OFF', `https://world.openfoodfacts.org/api/v2/product/${q}.json`],
           ['OBF', `https://world.openbeautyfacts.org/api/v2/product/${q}.json`],
@@ -1326,13 +1371,16 @@
       }
 
       // 3. Not found anywhere -> show smart "Link Barcode to Medicine OR Add New Product" card!
-      this.lastScanResult = { source: 'not_found', product: null, query: q, localItem: null, substitutes: [], gs1: gs1.isGS1 ? gs1 : null };
+      const detectedCo = ShardDB.detectCompany(q);
+      this.lastScanResult = { source: 'not_found', product: null, query: q, localItem: null, substitutes: [], gs1: gs1.isGS1 ? gs1 : null, detectedCo };
       if (!opts.silent) {
-        playBeep('err');
-        this.toast(this.tr(`Barcode "${q}" not linked yet — link to a medicine or save once!`, `बारकोड "${q}" लिंक नहीं है — दवा से जोड़ें या एक बार सेव करें!`), 'warn');
+        playBeep('warn');
+        this.toast(detectedCo ? this.tr(`${detectedCo.brand} barcode detected — select product below`, `${detectedCo.brand} बारकोड मिला — नीचे प्रोडक्ट चुनें`) : this.tr('Barcode not in open DB — link or save once', 'ओपन DB में नहीं मिला — लिंक या सेव करें'), 'warn');
       }
       if (opts.jumpTab && this.tab !== 'scan') this.tab = 'scan';
       this.render();
+      if (!opts.silent) this.scrollToScanResult();
+      if (detectedCo) this.filterLinkCandidates(detectedCo.brand);
     },
 
     linkBarcodeToMedicine(barcode, medName) {
@@ -1386,6 +1434,12 @@
       `).join('') || `<div class="text-xs text-[var(--muted-foreground)] py-3 text-center">${this.tr('Type 2+ letters to search all 252,447 Indian medicines, or save a new product.', '2,52,447 दवाइयों में खोजने के लिए 2+ अक्षर लिखें।')}</div>`;
     },
 
+    scrollToScanResult() {
+      setTimeout(() => {
+        const el = document.getElementById('scan-result-anchor');
+        if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }, 60);
+    },
     clearCameraNotice() {
       this.cameraNotice = null;
       this.render();
@@ -1636,26 +1690,69 @@
     },
 
     resetDemoData() {
-      if (!confirm(this.tr('Reset demo data back to defaults?', 'क्या आप डेमो डेटा रीसेट करना चाहते हैं?'))) return;
+      if (!confirm(this.tr('Clear all bills, stock, customers, and suppliers back to 0?', 'क्या सभी बिल, स्टॉक, ग्राहक और सप्लायर 0 करना चाहते हैं?'))) return;
       this.state = createDefaultState();
       this.saleCart = [];
       this.purchaseCart = [];
+      this.lastScanResult = null;
+      this.lastScanCode = '';
       this.save();
       this.render();
-      this.toast(this.tr('Demo data reset.', 'डेमो डेटा रीसेट हो गया।'), 'info');
+      this.toast(this.tr('All store data cleared to zero.', 'स्टोर डेटा 0 पर रीसेट हो गया।'), 'info');
+    },
+    loadSampleDemo() {
+      if (!confirm(this.tr('Load sample demo stock, bills, and parties for practice?', 'क्या प्रैक्टिस के लिए सैंपल डेमो स्टॉक और बिल लोड करें?'))) return;
+      this.state = createDemoState();
+      this.state.barcodeAliases = {};
+      this.save();
+      this.render();
+      this.toast(this.tr('Sample demo data loaded.', 'डेमो डेटा लोड हो गया।'), 'ok');
+    },
+    openStoreProfileModal() {
+      const st = this.state.store || {};
+      this.openModal(this.tr('Store Profile (Prints on Bills)', 'दुकान की जानकारी (बिल पर प्रिंट होगी)'), `
+        <form onsubmit="app.saveStoreProfile(event)" class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div class="sm:col-span-2"><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Medical Store Name *', 'मेडिकल स्टोर का नाम *')}</label><input name="name" required class="md-input" value="${esc(st.name || '')}" /></div>
+          <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Owner Name', 'मालिक का नाम')}</label><input name="owner" class="md-input" value="${esc(st.owner || '')}" /></div>
+          <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Phone', 'मोबाइल नं.')}</label><input name="phone" class="md-input" value="${esc(st.phone || '')}" /></div>
+          <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Drug License (DL No.)', 'ड्रग लाइसेंस (DL No.)')}</label><input name="dl" class="md-input" value="${esc(st.dl || '')}" /></div>
+          <div><label class="block mb-1 text-[var(--muted-foreground)]">GSTIN</label><input name="gstin" class="md-input font-mono" value="${esc(st.gstin || '')}" /></div>
+          <div class="sm:col-span-2"><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Address', 'पता')}</label><input name="address" class="md-input" value="${esc(st.address || '')}" /></div>
+          <div class="sm:col-span-2 flex justify-end gap-2 pt-2">
+            <button type="button" onclick="app.closeModal()" class="md-btn md-btn-secondary">${this.tr('Cancel', 'रद्द करें')}</button>
+            <button type="submit" class="md-btn md-btn-primary">${this.tr('Save Profile', 'सेव करें')}</button>
+          </div>
+        </form>
+      `);
+    },
+    saveStoreProfile(e) {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      this.state.store = {
+        name: String(fd.get('name') || 'My Medical Store').trim(),
+        owner: String(fd.get('owner') || '').trim(),
+        phone: String(fd.get('phone') || '').trim(),
+        dl: String(fd.get('dl') || '').trim(),
+        gstin: String(fd.get('gstin') || '').trim(),
+        address: String(fd.get('address') || '').trim(),
+      };
+      this.save({ type: 'STORE_UPDATED', summary: `Store profile updated: ${this.state.store.name}` });
+      this.closeModal();
+      this.render();
+      this.toast(this.tr('Store profile saved!', 'दुकान की जानकारी सेव हो गई!'), 'ok');
     },
 
     toast(msg, kind = 'info') {
       const c = document.getElementById('toast-container');
       if (!c) return;
-      while (c.children.length >= 2) c.firstChild.remove();
+      while (c.children.length >= 1) c.firstChild.remove();
       const el = document.createElement('div');
       const col = kind === 'ok' ? 'var(--success)' : kind === 'warn' ? 'var(--warning)' : kind === 'err' ? 'var(--error)' : 'var(--primary)';
       el.className = 'pointer-events-auto card px-3 py-2 text-xs font-medium shadow-lg flex items-center gap-2 view-enter cursor-pointer';
       el.onclick = () => el.remove();
       el.innerHTML = `<span class="w-2 h-2 rounded-full shrink-0" style="background:${col};"></span><span class="flex-1 leading-snug">${esc(msg)}</span><span class="text-[var(--muted-foreground)] text-[10px] pl-1">✕</span>`;
       c.appendChild(el);
-      setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .2s'; setTimeout(() => el.remove(), 220); }, 2800);
+      setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .2s'; setTimeout(() => el.remove(), 220); }, 2200);
     },
 
     openModal(title, html) {
@@ -1697,6 +1794,8 @@
       if (sIcon) sIcon.style.opacity = this.state.ui.sound ? '1' : '0.35';
       const note = document.getElementById('sb-cloud-note');
       if (note) note.textContent = this.tr('Local + Offline-First • Ready for Cloud (Firestore)', 'लोकल + ऑफ़लाइन रेडी • क्लाउड (Firestore) के लिए तैयार');
+      const sbName = document.getElementById('sb-store-name');
+      if (sbName) sbName.textContent = this.state?.store?.name || 'My Medical Store';
       const sub = document.getElementById('page-subtitle');
       if (sub) sub.textContent = this.tr('USB scanner active • Scan any barcode anywhere', 'USB स्कैनर सक्रिय • कहीं भी बारकोड स्कैन करें');
     },
@@ -1784,7 +1883,7 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M3 7V5a2 2 0 0 1 2-2h2M17 3h2a2 2 0 0 1 2 2v2M21 17v2a2 2 0 0 1-2 2h-2M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" y1="8" x2="7" y2="16"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="17" y1="8" x2="17" y2="16"/></svg>
             </div>
             <div class="min-w-0">
-              <div class="text-sm font-bold truncate">${this.tr('Scan Product', 'स्कैन करें')}</div>
+              <div class="text-sm font-bold leading-tight">${this.tr('Scan', 'स्कैन')}</div>
               <div class="text-[11px] text-[var(--muted-foreground)] truncate">${this.tr('Intro & salts', 'इंट्रो & सॉल्ट खोज')}</div>
             </div>
           </button>
@@ -1793,8 +1892,8 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M12 5v14M5 12h14"/></svg>
             </div>
             <div class="min-w-0">
-              <div class="text-sm font-bold truncate">${this.tr('New Sale Bill', 'नया बिल / Sale')}</div>
-              <div class="text-[11px] text-[var(--muted-foreground)] truncate">${this.tr('Fast POS billing', 'फ़ास्ट POS बिलिंग')}</div>
+              <div class="text-sm font-bold leading-tight">${this.tr('New Bill', 'नया बिल')}</div>
+              <div class="text-[11px] text-[var(--muted-foreground)] truncate">${this.tr('POS billing', 'POS बिलिंग')}</div>
             </div>
           </button>
           <button onclick="app.go('purchase')" class="card p-3.5 text-left hover:border-[var(--warning)] transition-colors flex items-center gap-3">
@@ -1802,8 +1901,8 @@
               <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="M12 22V12"/></svg>
             </div>
             <div class="min-w-0">
-              <div class="text-sm font-bold truncate">${this.tr('Add Purchase', 'परचेज़ चढ़ाएँ')}</div>
-              <div class="text-[11px] text-[var(--muted-foreground)] truncate">${this.tr('Stock & batches', 'स्टॉक + बैच एंट्री')}</div>
+              <div class="text-sm font-bold leading-tight">${this.tr('Purchase', 'परचेज़')}</div>
+              <div class="text-[11px] text-[var(--muted-foreground)] truncate">${this.tr('Add stock', 'स्टॉक जोड़ें')}</div>
             </div>
           </button>
           <button onclick="app.go('ledger')" class="card p-3.5 text-left hover:border-[var(--accent)] transition-colors flex items-center gap-3">
@@ -1845,7 +1944,7 @@
             <span class="badge ${this.state.ui.isOffline ? 'badge-warn' : 'badge-ok'}">
               ${this.state.ui.isOffline ? this.tr('● Offline Mode', '● ऑफ़लाइन मोड') : this.tr('● Online / Sync Ready', '● ऑनलाइन / सिंक रेडी')}
             </span>
-            <span class="text-[var(--muted-foreground)] truncate">
+            <span class="text-[var(--muted-foreground)] leading-snug">
               ${pending > 0
                 ? this.tr(`${pending} change(s) queued safely offline.`, `${pending} बदलाव सिंक कतार में सुरक्षित हैं।`)
                 : this.tr('All bills & stock are saved instantly in local IndexedDB.', 'सभी बिल व स्टॉक लोकल IndexedDB में तुरंत सेव होते हैं।')}
@@ -1886,7 +1985,12 @@
               <h3 class="text-sm font-bold">${this.tr('Recent Sales', 'हाल की बिक्री')}</h3>
               <button onclick="app.moreTab='bills'; app.go('more')" class="text-xs font-medium" style="color: var(--link);">${this.tr('All bills →', 'सभी बिल →')}</button>
             </div>
-            <div class="divide-y divide-[var(--card-border)]">
+            ${recentSales.length === 0
+              ? `<div class="text-xs text-[var(--muted-foreground)] py-6 text-center space-y-2">
+                  <div>${this.tr('No bills yet — your store starts clean at ₹0.', 'अभी कोई बिल नहीं है — आपका स्टोर ₹0 से साफ़ शुरू हुआ है।')}</div>
+                  <button onclick="app.go('scan')" class="md-btn md-btn-secondary !py-1 !px-3 text-xs">${this.tr('Scan First Product', 'पहला प्रोडक्ट स्कैन करें')}</button>
+                </div>`
+              : `<div class="divide-y divide-[var(--card-border)]">
               ${recentSales.map(b => `
                 <div onclick="app.showInvoiceModal('${b.id}')" class="py-2.5 flex items-center justify-between gap-2 text-xs cursor-pointer hover:opacity-80">
                   <div class="min-w-0">
@@ -1902,7 +2006,7 @@
                   </div>
                 </div>
               `).join('')}
-            </div>
+            </div>`}
           </div>
         </div>
       </div>`;
@@ -1929,19 +2033,27 @@
       let resultHTML = '';
       if (r && r.source === 'not_found') {
         const defaultHits = this.getIndiaPharma().slice(0, 6);
+        const co = r.detectedCo;
+        const coEsc = co ? esc(co.brand).replace(/'/g, "\\'") : '';
         resultHTML = `<div class="card p-4 sm:p-5 space-y-3">
           <div class="flex flex-wrap items-start justify-between gap-2">
-            <div>
-              <div class="text-sm font-bold">${this.tr('Link Barcode', 'बारकोड लिंक करें')}: <span class="font-mono">${esc(r.query)}</span></div>
-              <p class="text-xs text-[var(--muted-foreground)] mt-0.5">${this.tr(
-                'This strip barcode is not yet linked. Pick a medicine from the 122-brand Indian Pharma DB below to link it forever (offline <5ms!), or save a brand-new item.',
-                'यह बारकोड अभी लिंक नहीं है। नीचे 122-ब्रांड इंडियन फ़ार्मा डेटाबेस से दवा चुनकर हमेशा के लिए लिंक करें, या नया प्रोडक्ट सेव करें।'
+            <div class="min-w-0 flex-1">
+              <div class="text-sm font-bold flex flex-wrap items-center gap-1.5">
+                <span>${this.tr('Not in Open DB yet:', 'ओपन DB में नहीं मिला:')}</span>
+                <span class="font-mono">${esc(r.query)}</span>
+              </div>
+              ${co ? `<div class="mt-1 inline-flex flex-wrap items-center gap-1.5 badge badge-ok">
+                ${this.tr(`Detected Brand: ${co.brand} (GS1 ${co.prefix} • ${co.count} verified items)`, `पहचानी गई कंपनी: ${co.brand} (GS1 ${co.prefix} • ${co.count} सत्यापित प्रोडक्ट)`)}
+              </div>` : ''}
+              <p class="text-xs text-[var(--muted-foreground)] mt-1.5 leading-relaxed">${this.tr(
+                'Link this barcode once to any of the 2,52,447 Indian medicines below, OR save it as a new product — next scan opens in <5ms offline forever.',
+                'इस बारकोड को नीचे 2,52,447 दवाइयों में से किसी से 1-टैप में लिंक करें या नया प्रोडक्ट सेव करें — अगली बार <5ms में ऑफ़लाइन खुलेगा।'
               )}</p>
             </div>
-            <button onclick="app.openAddProductModal('${esc(r.query)}')" class="md-btn md-btn-primary !py-1.5 !px-3 text-xs">${this.tr('+ Save New Product', '+ नया प्रोडक्ट सेव')}</button>
+            <button onclick="app.openAddProductModal('${esc(r.query)}', '${coEsc}')" class="md-btn md-btn-primary !py-1.5 !px-3 text-xs shrink-0">${this.tr('+ Save New Product', '+ नया प्रोडक्ट सेव')}</button>
           </div>
           ${r.gs1 ? `<div class="badge badge-info">GS1 DataMatrix Detected • Exp: ${esc(r.gs1.exp || '-')} • Batch: ${esc(r.gs1.batch || '-')}</div>` : ''}
-          <input class="md-input" placeholder="${this.tr('Type medicine name, salt, or company (e.g. dolo, pan-d, zerodol, telma)...', 'दवा का नाम, सॉल्ट या कंपनी लिखें (जैसे dolo, pan-d, zerodol)...')}"
+          <input class="md-input" value="${co ? esc(co.brand) : ''}" placeholder="${this.tr('Type medicine name, salt, or company (e.g. himalaya, dolo, pan-d)...', 'दवा का नाम, सॉल्ट या कंपनी लिखें (जैसे himalaya, dolo, pan-d)...')}"
             oninput="app.filterLinkCandidates(this.value)" />
           <div id="link-med-results" data-bc="${esc(r.query)}" class="max-h-64 overflow-y-auto">
             ${defaultHits.map(m => `
@@ -2140,14 +2252,16 @@
             <div class="absolute bottom-2 left-0 right-0 text-center text-[11px] text-white/90 bg-black/50 py-1">${this.tr('Point camera at a barcode', 'बारकोड को कैमरे के सामने रखें')}</div>
           </div>
 
-          <div class="flex flex-wrap items-center gap-1.5 pt-1">
-            <span class="text-[11px] text-[var(--muted-foreground)] mr-1">${this.tr('Test scan:', 'टेस्ट स्कैन:')}</span>
-            ${sampleScans.map(s => `
-              <button onclick="app.lookupBarcode('${s.code}')" class="badge badge-neutral hover:opacity-80 cursor-pointer transition-opacity">
-                ${esc(s.label)}
-              </button>
-            `).join('')}
-          </div>
+          <details class="pt-1">
+            <summary class="text-[11px] font-medium text-[var(--muted-foreground)] cursor-pointer select-none">${this.tr('Try sample barcodes / medicines (tap to expand)', 'सैंपल बारकोड / दवा आज़माएँ (खोलने के लिए टैप करें)')}</summary>
+            <div class="flex flex-wrap items-center gap-1.5 pt-2">
+              ${sampleScans.map(s => `
+                <button onclick="app.lookupBarcode('${s.code}')" class="badge badge-neutral hover:opacity-80 cursor-pointer transition-opacity">
+                  ${esc(s.label)}
+                </button>
+              `).join('')}
+            </div>
+          </details>
           <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--card-border)] text-[11px]">
             <div class="flex flex-wrap items-center gap-1.5 text-[var(--muted-foreground)]">
               <span class="badge badge-ok">Offline DB Ready</span>
@@ -2160,7 +2274,7 @@
           </div>
         </div>
 
-        ${resultHTML}
+        <div id="scan-result-anchor" style="scroll-margin-top: 64px;">${resultHTML}</div>
       </div>`;
     },
 
@@ -2285,7 +2399,7 @@
               <button onclick="const el=document.getElementById('sale-search'); app.handleBarcodeScanned(el.value, 'sale'); el.value='';" class="md-btn md-btn-primary">${this.tr('Add', 'जोड़ें')}</button>
             </div>
             <div id="sale-quick-list" class="flex flex-wrap gap-1.5">
-              ${quickItems.map(p => {
+              ${quickItems.length === 0 ? `<span class="text-xs text-[var(--muted-foreground)]">${this.tr('No stock yet — add via Purchase or Scan first.', 'अभी कोई स्टॉक नहीं है — पहले परचेज़ या स्कैन से जोड़ें।')}</span>` : quickItems.map(p => {
                 const q = this.totalQty(p);
                 return `<button onclick="app.addToSaleCart('${p.id}')" class="badge ${q > 0 ? 'badge-neutral hover:border-[var(--primary)] cursor-pointer' : 'badge-err opacity-60'}">
                   + ${esc(p.name)} (${q})
@@ -2518,7 +2632,7 @@
           <div>
             <label class="text-xs text-[var(--muted-foreground)] block mb-1">${this.tr('Supplier / Distributor', 'सप्लायर / डिस्ट्रीब्यूटर')}</label>
             <select class="md-input" onchange="app.purchaseMeta.supplierId=this.value">
-              ${this.state.suppliers.map(s => `<option value="${s.id}" ${this.purchaseMeta.supplierId===s.id?'selected':''}>${esc(s.name)}</option>`).join('')}
+              <option value="">${this.tr('Cash / Direct Supplier', 'कैश / डायरेक्ट सप्लायर')}</option>${this.state.suppliers.map(s => `<option value="${s.id}" ${this.purchaseMeta.supplierId===s.id?'selected':''}>${esc(s.name)}</option>`).join('')}
             </select>
           </div>
           <div>
@@ -2707,12 +2821,12 @@
       this.lookupBarcode(barcode, { silent: true, jumpTab: false });
     },
 
-    openAddProductModal(prefillBarcode = '') {
+    openAddProductModal(prefillBarcode = '', prefillCompany = '') {
       this.openModal(this.tr('Add New Product / Medicine', 'नया प्रोडक्ट / दवा जोड़ें'), `
         <form onsubmit="app.submitNewProduct(event)" class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
           <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Barcode *', 'बारकोड *')}</label><input name="barcode" required class="md-input font-mono" value="${esc(prefillBarcode)}" placeholder="8901234567890" /></div>
           <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Product / Brand Name *', 'प्रोडक्ट / ब्रांड नाम *')}</label><input name="name" required class="md-input" placeholder="e.g. Crocin Advance 500" /></div>
-          <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Company', 'कंपनी')}</label><input name="company" class="md-input" placeholder="e.g. GSK" /></div>
+          <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Company', 'कंपनी')}</label><input name="company" class="md-input" value="${esc(prefillCompany)}" placeholder="e.g. Himalaya, GSK" /></div>
           <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Salt / Composition', 'सॉल्ट / कंपोजीशन')}</label><input name="salt" class="md-input" placeholder="e.g. Paracetamol (500mg)" /></div>
           <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Rack / Shelf', 'रैक / शेल्फ़')}</label><input name="rack" class="md-input" value="A-2" /></div>
           <div><label class="block mb-1 text-[var(--muted-foreground)]">GST %</label><select name="gst" class="md-input"><option value="12">12%</option><option value="5">5%</option><option value="18">18%</option><option value="0">0%</option></select></div>
@@ -3034,7 +3148,9 @@
                 ${this.tr('Restore JSON', 'JSON रिस्टोर करें')}
                 <input type="file" accept=".json" class="hidden" onchange="app.restoreJSONBackup(this)" />
               </label>
-              <button onclick="app.resetDemoData()" class="md-btn md-btn-danger">${this.tr('Reset Demo Data', 'डेमो डेटा रीसेट')}</button>
+              <button onclick="app.openStoreProfileModal()" class="md-btn md-btn-secondary">${this.tr('Edit Store Profile', 'दुकान की जानकारी')}</button>
+              <button onclick="app.loadSampleDemo()" class="md-btn md-btn-secondary">${this.tr('Load Demo Data', 'डेमो डेटा लोड करें')}</button>
+              <button onclick="app.resetDemoData()" class="md-btn md-btn-danger">${this.tr('Clear All (Reset to 0)', 'सब साफ़ करें (0)')}</button>
             </div>
           </div>
 
