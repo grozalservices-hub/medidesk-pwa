@@ -1,5 +1,5 @@
-const CACHE_NAME = 'medidesk-offline-v2';
-const APP_SHELL = ['./', './index.html', './manifest.json', './tailwindcss.min.js', './catalog_india.js'];
+const CACHE_NAME = 'medidesk-offline-v3';
+const APP_SHELL = ['./', './index.html', './manifest.json', './tailwindcss.min.js', './catalog_india.js', './db/meta.json'];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -18,15 +18,14 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
   const url = new URL(event.request.url);
-  // Network-first for external barcode APIs; cache-first for app shell
   if (url.origin !== self.location.origin) {
-    event.respondWith(
-      fetch(event.request).catch(() => caches.match(event.request))
-    );
+    event.respondWith(fetch(event.request).catch(() => caches.match(event.request)));
     return;
   }
+  // Cache-first for app shell AND lazily fetched /db/ shards (so scanned products work offline forever!)
   event.respondWith(
     caches.match(event.request).then((cached) => {
+      if (cached && url.pathname.includes('/db/')) return cached;
       const fetchPromise = fetch(event.request)
         .then((res) => {
           if (res && res.status === 200) {

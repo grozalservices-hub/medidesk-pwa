@@ -768,6 +768,176 @@
   }
 
   // ---------------- Main Application Controller ----------------
+  // ---------------- Sharded 275K+ Static Database Engine (Zero Backend!) ----------------
+  // Serves 252,447 Indian medicines + 22,903 real barcodes + 11,747 salt groups via tiny lazy shards.
+  const ShardDB = {
+    meta: null,
+    bcCache: new Map(),
+    medCache: new Map(),
+    saltCache: new Map(),
+
+    hash(str, buckets) {
+      let h = 2166136261;
+      const s = String(str || '');
+      for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return (h >>> 0) % buckets;
+    },
+    prefix2(name) {
+      const c = String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+      if (c.length >= 2) return c.slice(0, 2);
+      if (c.length === 1) return c[0] + '_';
+      return '__';
+    },
+    normSaltKey(s) {
+      return String(s || '').toLowerCase().replace(/[^a-z0-9+]/g, ' ').replace(/\s+/g, ' ').trim();
+    },
+    async loadMeta() {
+      if (this.meta) return this.meta;
+      try {
+        const res = await fetch('./db/meta.json');
+        if (res.ok) this.meta = await res.json();
+      } catch {}
+      return this.meta;
+    },
+    async fetchJsonCached(url, map) {
+      if (map.has(url)) return map.get(url);
+      try {
+        const res = await fetch(url);
+        if (!res.ok) { map.set(url, null); return null; }
+        const data = await res.json();
+        map.set(url, data);
+        return data;
+      } catch {
+        return null;
+      }
+    },
+    async lookupBarcode(code) {
+      const c = String(code || '').trim();
+      if (!/^\d{8,14}$/.test(c)) return null;
+      const b = String(this.hash(c, 64)).padStart(2, '0');
+      const shard = await this.fetchJsonCached(`./db/bc/${b}.json`, this.bcCache);
+      if (!shard || !shard[c]) return null;
+      const [name, brand, pack, cat, img, src] = shard[c];
+      return {
+        barcode: c,
+        name: name || `Product ${c}`,
+        company: brand || 'Packaged Brand',
+        pack: pack || '1 Unit',
+        category: cat || 'FMCG / OTC',
+        salt: 'General Packaged Product / OTC',
+        saltKey: '',
+        mrp: 0,
+        gst: src === 'OBF' || src === 'OPF' ? 18 : 12,
+        hsn: src === 'OBF' ? '33049990' : (src === 'OPF' ? '38089400' : '21069099'),
+        rx: 'OTC',
+        color: src === 'OPF' ? '#059669' : (src === 'OBF' ? '#0284c7' : '#f97316'),
+        shape: /ml|liquid|oil|wash|shampoo|lotion|syrup/i.test(name + ' ' + pack) ? 'bottle' : 'box',
+        img: img || '',
+        src: src || 'PS',
+        intro: `Verified real barcode (${src === 'PS' ? 'PackSense India Dec 2026' : src}). Verify pack MRP and set opening stock before billing.`,
+        introHi: `सत्यापित असली बारकोड (${src === 'PS' ? 'PackSense India Dec 2026' : src})। बिलिंग से पहले पैक MRP और स्टॉक सेट करें।`
+      };
+    },
+    rowToMed(row) {
+      // [name, mrp, mfr, pack, salt, disc, uses?, side_fx?, img?]
+      const [name, mrp, mfr, pack, salt, disc, uses, sfx, img] = row;
+      const skey = this.normSaltKey(salt);
+      return {
+        barcode: '',
+        name,
+        company: mfr || 'Indian Pharma',
+        pack: pack || '1 Pack',
+        category: /syrup|susp|drop/i.test(pack) ? 'Liquid / Syrup' : (/inj|vial/i.test(pack) ? 'Injection' : (/gel|cream|oint/i.test(pack) ? 'Topical' : 'Medicine')),
+        salt: salt || 'See pack label',
+        saltKey: skey,
+        mrp: Number(mrp || 0),
+        gst: 12,
+        hsn: '30049099',
+        rx: 'H',
+        color: disc ? '#64748b' : '#0284c7',
+        shape: /syrup|bottle|drop|liquid/i.test(pack) ? 'bottle' : (/tube|cream|gel|oint|box|sachet/i.test(pack) ? 'box' : 'strip'),
+        discontinued: !!disc,
+        uses: uses || '',
+        sideEffects: sfx || '',
+        img: img || '',
+        src: 'SHARD_MED',
+        intro: uses ? `Uses: ${uses}` : 'From 252,447 Indian Medicines Master DB (reference MRP — verify physical pack before billing).',
+        introHi: uses ? `उपयोग: ${uses}` : '2,52,447 इंडियन दवा डेटाबेस से (रेफरेंस MRP — बिलिंग से पहले पैक पर जाँचें)।'
+      };
+    },
+    async searchMedicines(query, limit = 25) {
+      const q = String(query || '').trim().toLowerCase();
+      if (q.length < 2) return [];
+      const p2 = this.prefix2(q);
+      const shard = await this.fetchJsonCached(`./db/med/${p2}.json`, this.medCache);
+      if (!shard) return [];
+      const out = [];
+      // Exact startsWith first, then contains
+      for (const row of shard) {
+        if (row[0].toLowerCase().startsWith(q)) {
+          out.push(row);
+          if (out.length >= limit) break;
+        }
+      }
+      if (out.length < limit) {
+        for (const row of shard) {
+          const nm = row[0].toLowerCase();
+          if (!nm.startsWith(q) && (nm.includes(q) || (row[4] || '').toLowerCase().includes(q) || (row[2] || '').toLowerCase().includes(q))) {
+            out.push(row);
+            if (out.length >= limit) break;
+          }
+        }
+      }
+      return out.map(r => this.rowToMed(r));
+    },
+    async lookupSaltSubstitutes(saltKey, scannedProd) {
+      const cands = new Set();
+      const addVar = (raw) => {
+        const s = this.normSaltKey(raw);
+        if (!s || s.length < 4) return;
+        cands.add(s);
+        cands.add(s.replace(/\bamoxicillin\b/g, 'amoxycillin').replace(/\bacetaminophen\b/g, 'paracetamol'));
+        cands.add(s.replace(/\bamoxycillin\b/g, 'amoxicillin'));
+      };
+      addVar(scannedProd?.salt);
+      addVar(saltKey);
+      for (const v of cands) {
+        const b = String(this.hash(v, 128)).padStart(2, '0');
+        const shard = await this.fetchJsonCached(`./db/salt/${b}.json`, this.saltCache);
+        if (shard && shard[v]) {
+          return shard[v].map(([name, mrp, mfr, pack, disc]) => ({
+            barcode: '', name, company: mfr || 'Indian Pharma', pack: pack || '',
+            salt: scannedProd?.salt || v, saltKey: v, mrp: Number(mrp || 0),
+            discontinued: !!disc, src: 'SHARD_MED'
+          }));
+        }
+      }
+      return [];
+    },
+    async sampleBarcodes(limit = 40, query = '') {
+      const q = String(query || '').trim().toLowerCase();
+      const hits = [];
+      // Load a few shards for quick browsing
+      const bucketsToScan = q ? [0, 1, 2, 3, 21] : [21, 0, 1];
+      for (const bn of bucketsToScan) {
+        const b = String(bn).padStart(2, '0');
+        const shard = await this.fetchJsonCached(`./db/bc/${b}.json`, this.bcCache);
+        if (!shard) continue;
+        for (const [code, val] of Object.entries(shard)) {
+          const [name, brand, pack, cat, img, src] = val;
+          if (!q || code.includes(q) || name.toLowerCase().includes(q) || (brand || '').toLowerCase().includes(q)) {
+            hits.push({ barcode: code, name, company: brand, pack, category: cat, img, src, mrp: 0, salt: cat });
+            if (hits.length >= limit) return hits;
+          }
+        }
+      }
+      return hits;
+    }
+  };
+
   const app = {
     state: null,
     tab: 'home',
@@ -825,6 +995,7 @@
         if (e.target.id === 'modal-root') this.closeModal();
       });
 
+      ShardDB.loadMeta().then(() => { if (this.tab === 'scan' || this.tab === 'home') this.render(); });
       this.lookupBarcode('8901148201014', { silent: true, jumpTab: false });
       this.render();
     },
@@ -910,11 +1081,14 @@
       ];
     },
     getDatabaseStats() {
+      const m = ShardDB.meta;
       return {
         stocked: this.state.inventory.length,
         learned: (this.state.customCatalog || []).length + Object.keys(this.state.barcodeAliases || {}).length,
-        realBarcodes: this.getRealBarcodes().length,
-        pharmaBrands: this.getIndiaPharma().length,
+        realBarcodes: m?.totalBarcodes || this.getRealBarcodes().length,
+        pharmaBrands: m?.totalMedicines || this.getIndiaPharma().length,
+        salts: m?.totalSalts || 33,
+        enriched: m?.enrichedMedicines || 0,
       };
     },
     findSubstitutes(prod) {
@@ -946,6 +1120,64 @@
         });
       }
       return out.sort((a, b) => (a.mrp || 999999) - (b.mrp || 999999));
+    },
+
+    async enrichProductPhotoLive(prod) {
+      if (!prod || prod.img || !prod.barcode || !/^\d{8,14}$/.test(prod.barcode) || this.state.ui.isOffline) return;
+      const hosts = [
+        `https://world.openfoodfacts.org/api/v2/product/${prod.barcode}.json`,
+        `https://world.openbeautyfacts.org/api/v2/product/${prod.barcode}.json`,
+        `https://world.openproductsfacts.org/api/v2/product/${prod.barcode}.json`,
+      ];
+      try {
+        const winner = await Promise.any(hosts.map(async (url) => {
+          const ctrl = new AbortController();
+          const t = setTimeout(() => ctrl.abort(), 5000);
+          try {
+            const r = await fetch(url, { signal: ctrl.signal });
+            clearTimeout(t);
+            if (!r.ok) throw new Error('404');
+            const d = await r.json();
+            const img = d?.product?.image_front_small_url || d?.product?.image_front_url || '';
+            if (!img) throw new Error('noimg');
+            return { img, ing: d?.product?.ingredients_text || '' };
+          } catch (e) { clearTimeout(t); throw e; }
+        }));
+        if (this.lastScanResult?.product?.barcode === prod.barcode) {
+          this.lastScanResult.product.img = winner.img;
+          if (winner.ing && String(this.lastScanResult.product.salt || '').startsWith('General')) {
+            this.lastScanResult.product.salt = String(winner.ing).replace(/\n/g, ' ').slice(0, 140);
+          }
+          if (!this.state.customCatalog) this.state.customCatalog = [];
+          this.state.customCatalog.unshift({ ...this.lastScanResult.product });
+          StoreDB.save(this.state);
+          if (this.tab === 'scan') this.render();
+        }
+      } catch {}
+    },
+
+    async mergeRemoteSubstitutes(prod, baseSubs) {
+      const sk = prod?.saltKey || ShardDB.normSaltKey(prod?.salt);
+      if (!sk) return baseSubs;
+      const remote = await ShardDB.lookupSaltSubstitutes(sk, prod);
+      if (!remote.length) return baseSubs;
+      const seen = new Set(baseSubs.map(x => (x.name || '').toLowerCase().trim()));
+      const merged = [...baseSubs];
+      for (const r of remote) {
+        const k = r.name.toLowerCase().trim();
+        if (seen.has(k)) continue;
+        seen.add(k);
+        const localItem = this.state.inventory.find(x => x.name.toLowerCase() === k) || null;
+        const stockQty = localItem ? this.totalQty(localItem) : 0;
+        const bestPtr = localItem && localItem.batches.length ? localItem.batches[0].ptr : Number(((r.mrp || 0) * 0.68).toFixed(2));
+        const marginPct = r.mrp > 0 ? Math.round(((r.mrp - bestPtr) / r.mrp) * 100) : 0;
+        merged.push({
+          ...r, localItem, stockQty, bestPtr, marginPct,
+          savingsVsScanned: Number(((prod.mrp || 0) - (r.mrp || 0)).toFixed(2)),
+          isScanned: k === (prod.name || '').toLowerCase().trim()
+        });
+      }
+      return merged.sort((a, b) => (a.discontinued ? 1 : 0) - (b.discontinued ? 1 : 0) || (a.mrp || 999999) - (b.mrp || 999999));
     },
 
     async lookupBarcode(rawQuery, opts = { silent: false, jumpTab: true }) {
@@ -986,7 +1218,16 @@
       if (ref) {
         const srcLabel = ref.src === 'OFF' || ref.src === 'OBF' || ref.src === 'OPF' ? 'verified_db'
           : ref.src === 'INDIA_PHARMA' ? 'pharma_db' : 'reference';
-        this.lastScanResult = { source: srcLabel, product: ref, localItem: null, substitutes: this.findSubstitutes(ref), gs1: gs1.isGS1 ? gs1 : null };
+        const baseSubs = this.findSubstitutes(ref);
+        this.lastScanResult = { source: srcLabel, product: ref, localItem: null, substitutes: baseSubs, gs1: gs1.isGS1 ? gs1 : null };
+        if (ref.saltKey || ref.salt) {
+          this.mergeRemoteSubstitutes(ref, baseSubs).then(all => {
+            if (this.lastScanResult?.product?.name === ref.name && all.length > baseSubs.length) {
+              this.lastScanResult.substitutes = all;
+              if (this.tab === 'scan') this.render();
+            }
+          });
+        }
         if (!opts.silent) {
           playBeep('ok');
           this.toast(this.tr(`Found: ${ref.name}`, `मिला: ${ref.name}`), 'info');
@@ -994,6 +1235,41 @@
         if (opts.jumpTab && this.tab !== 'scan') this.tab = 'scan';
         this.render();
         return;
+      }
+
+      // 1B. Sharded 22,903 Real Indian Barcodes (PackSense India Dec 2026 + OpenFacts photo DB!)
+      if (/^\d{8,14}$/.test(q)) {
+        const sbc = await ShardDB.lookupBarcode(q);
+        if (sbc) {
+          this.lastScanResult = { source: 'verified_db', product: sbc, localItem: null, substitutes: [], gs1: gs1.isGS1 ? gs1 : null };
+          if (!opts.silent) {
+            playBeep('ok');
+            this.toast(this.tr(`Verified DB match: ${sbc.name}`, `सत्यापित DB में मिला: ${sbc.name}`), 'ok');
+          }
+          if (opts.jumpTab && this.tab !== 'scan') this.tab = 'scan';
+          this.render();
+          // Fetch real live photo silently in background if missing!
+          if (!sbc.img) this.enrichProductPhotoLive(sbc);
+          return;
+        }
+      }
+
+      // 1C. Sharded 252,447 Indian Medicines Search (by name/salt/company — loads 1 tiny shard!)
+      if (!/^\d{8,14}$/.test(q) && q.length >= 2) {
+        const meds = await ShardDB.searchMedicines(q, 12);
+        if (meds.length > 0) {
+          const best = meds[0];
+          const baseSubs = this.findSubstitutes(best);
+          const allSubs = await this.mergeRemoteSubstitutes(best, baseSubs);
+          this.lastScanResult = { source: 'pharma_db', product: best, localItem: null, substitutes: allSubs, matches: meds.slice(1, 8), gs1: gs1.isGS1 ? gs1 : null };
+          if (!opts.silent) {
+            playBeep('ok');
+            this.toast(this.tr(`Found in 252K Pharma DB: ${best.name}`, `2.52L फ़ार्मा DB में मिला: ${best.name}`), 'info');
+          }
+          if (opts.jumpTab && this.tab !== 'scan') this.tab = 'scan';
+          this.render();
+          return;
+        }
       }
 
       // 2. Live Parallel Multi-API Lookup (Open Food Facts + Open Beauty Facts + Open Products Facts)
@@ -1067,7 +1343,8 @@
       const local = this.state.inventory.find(i => i.name.toLowerCase() === medName.toLowerCase());
       if (local && !local.barcode) local.barcode = barcode;
       // Also cache a linked entry in customCatalog from India Pharma catalog so lookup works offline instantly
-      const ref = [...this.getIndiaPharma(), ...MASTER_CATALOG].find(i => i.name.toLowerCase() === medName.toLowerCase());
+      let ref = [...this.getIndiaPharma(), ...MASTER_CATALOG].find(i => i.name.toLowerCase() === medName.toLowerCase());
+      if (!ref && this.lastScanResult?.product?.name?.toLowerCase() === medName.toLowerCase()) ref = this.lastScanResult.product;
       if (ref) {
         if (!this.state.customCatalog) this.state.customCatalog = [];
         this.state.customCatalog.unshift({ ...ref, barcode });
@@ -1078,30 +1355,35 @@
       this.lookupBarcode(barcode, { silent: true, jumpTab: false });
     },
 
-    filterLinkCandidates(q) {
+    async filterLinkCandidates(q) {
       const box = document.getElementById('link-med-results');
       if (!box) return;
       const bc = box.getAttribute('data-bc') || '';
-      const s = String(q || '').trim().toLowerCase();
-      const pool = [...this.state.inventory, ...this.getIndiaPharma()];
-      const seen = new Set();
-      const hits = pool.filter(i => {
-        const k = i.name.toLowerCase();
-        if (seen.has(k)) return false;
-        if (!s) return seen.add(k), true;
-        const ok = k.includes(s) || (i.salt || '').toLowerCase().includes(s) || (i.company || '').toLowerCase().includes(s);
-        if (ok) seen.add(k);
-        return ok;
-      }).slice(0, 8);
+      const s = String(q || '').trim();
+      let hits = [];
+      if (s.length >= 2) {
+        hits = await ShardDB.searchMedicines(s, 15);
+      }
+      if (hits.length === 0) {
+        const sl = s.toLowerCase();
+        const pool = [...this.state.inventory, ...this.getIndiaPharma()];
+        const seen = new Set();
+        hits = pool.filter(i => {
+          const k = i.name.toLowerCase();
+          if (seen.has(k)) return false;
+          if (!sl || k.includes(sl) || (i.salt || '').toLowerCase().includes(sl)) { seen.add(k); return true; }
+          return false;
+        }).slice(0, 10);
+      }
       box.innerHTML = hits.map(m => `
         <div class="flex items-center justify-between gap-2 py-2 border-b border-[var(--card-border)] text-xs">
           <div class="min-w-0">
-            <div class="font-bold truncate">${esc(m.name)}</div>
+            <div class="font-bold truncate">${esc(m.name)} ${m.discontinued ? `<span class="badge badge-err">Discontinued</span>` : ''}</div>
             <div class="text-[11px] text-[var(--muted-foreground)] truncate">${esc(m.salt || '')} • ${esc(m.company)} • MRP ${fmtINR(m.mrp)}</div>
           </div>
           <button onclick="app.linkBarcodeToMedicine('${esc(bc)}', '${esc(m.name).replace(/'/g, "\\'")}')" class="md-btn md-btn-primary !py-1 !px-2.5 text-[11px] shrink-0">${this.tr('Link', 'लिंक')}</button>
         </div>
-      `).join('') || `<div class="text-xs text-[var(--muted-foreground)] py-3 text-center">${this.tr('No catalog match — click + Save New Product below.', 'कोई मैच नहीं — नीचे + नया प्रोडक्ट सेव करें।')}</div>`;
+      `).join('') || `<div class="text-xs text-[var(--muted-foreground)] py-3 text-center">${this.tr('Type 2+ letters to search all 252,447 Indian medicines, or save a new product.', '2,52,447 दवाइयों में खोजने के लिए 2+ अक्षर लिखें।')}</div>`;
     },
 
     clearCameraNotice() {
@@ -1638,8 +1920,10 @@
         { code: '8904352004049', label: this.tr('Biotique Face Wash', 'Biotique Face Wash') },
         { code: '8901088150095', label: 'Parachute Oil' },
         { code: '8901148201014', label: 'Dolo 650 (Salt Compare)' },
-        { code: 'Zerodol-SP', label: 'Zerodol-SP (Pharma DB)' },
-        { code: 'Telma 40', label: 'Telma 40 (BP Salt)' },
+        { code: 'Augmentin 625 Duo', label: 'Augmentin 625 (Photo+25 Subs)' },
+        { code: 'Ascoril LS Syrup', label: 'Ascoril LS Syrup (Uses)' },
+        { code: 'Zerodol-SP', label: 'Zerodol-SP' },
+        { code: 'Telma 40', label: 'Telma 40' },
       ];
 
       let resultHTML = '';
@@ -1717,6 +2001,13 @@
                 </div>
 
                 <p class="text-xs text-[var(--muted-foreground)] leading-relaxed">${esc(introText)}</p>
+                ${p.discontinued ? `<span class="badge badge-err">${this.tr('Marked Discontinued in Master DB', 'मास्टर DB में बंद (Discontinued) चिह्नित')}</span>` : ''}
+                ${p.sideEffects ? `<div class="text-[11px] text-[var(--muted-foreground)]"><b>${this.tr('Common Side Effects', 'संभावित साइड इफेक्ट्स')}:</b> ${esc(p.sideEffects)}</div>` : ''}
+                ${r.matches && r.matches.length ? `
+                  <div class="flex flex-wrap items-center gap-1.5 pt-1">
+                    <span class="text-[11px] text-[var(--muted-foreground)]">${this.tr('Related:', 'संबंधित:')}</span>
+                    ${r.matches.map(m => `<button onclick="app.lookupBarcode('${esc(m.name).replace(/'/g, "\\'")}')" class="badge badge-neutral cursor-pointer hover:opacity-80">${esc(m.name)} (${fmtINR(m.mrp)})</button>`).join('')}
+                  </div>` : ''}
 
                 ${local && bestBatch ? `
                   <div class="flex flex-wrap items-center gap-3 text-xs pt-1">
@@ -1860,7 +2151,7 @@
           <div class="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--card-border)] text-[11px]">
             <div class="flex flex-wrap items-center gap-1.5 text-[var(--muted-foreground)]">
               <span class="badge badge-ok">Offline DB Ready</span>
-              <span><b>${dbStats.stocked}</b> ${this.tr('Stocked', 'स्टॉक')} • <b>${dbStats.realBarcodes}</b> ${this.tr('Real Barcodes', 'असली बारकोड')} • <b>${dbStats.pharmaBrands}</b> ${this.tr('Pharma Brands', 'फ़ार्मा ब्रांड')} • 3 ${this.tr('Live APIs', 'लाइव API')}</span>
+              <span><b>${dbStats.stocked}</b> ${this.tr('Stocked', 'स्टॉक')} • <b>${dbStats.realBarcodes.toLocaleString('en-IN')}</b> ${this.tr('Barcodes', 'बारकोड')} • <b>${dbStats.pharmaBrands.toLocaleString('en-IN')}</b> ${this.tr('Medicines', 'दवाइयाँ')} • <b>${dbStats.salts.toLocaleString('en-IN')}</b> ${this.tr('Salts', 'सॉल्ट')} • 3 ${this.tr('Live APIs', 'लाइव API')}</span>
             </div>
             <div class="flex gap-1.5">
               <button onclick="app.openCatalogBrowser()" class="md-btn md-btn-secondary !py-1 !px-2.5 text-[11px]">${this.tr('Browse Database', 'डेटाबेस देखें')}</button>
@@ -2835,50 +3126,67 @@
       this.toast(this.tr('WhatsApp bill copied!', 'WhatsApp बिल टेक्स्ट कॉपी हो गया!'), 'ok');
     },
 
-    openCatalogBrowser(filter = 'real', query = '') {
-      const real = this.getRealBarcodes();
-      const pharma = this.getIndiaPharma();
-      const renderRows = (f, q) => {
-        const s = String(q || '').trim().toLowerCase();
-        const src = f === 'pharma' ? pharma : real;
-        const rows = src.filter(x => !s || x.name.toLowerCase().includes(s) || (x.barcode||'').includes(s) || (x.company||'').toLowerCase().includes(s) || (x.salt||'').toLowerCase().includes(s)).slice(0, 60);
-        return rows.map(x => `
+    openCatalogBrowser(filter = 'pharma', query = '') {
+      const st = this.getDatabaseStats();
+      this._dbTab = filter;
+      const drawList = async (f, q) => {
+        const listEl = document.getElementById('db-browser-list');
+        if (!listEl) return;
+        let rows = [];
+        if (f === 'pharma') {
+          if (q && q.trim().length >= 2) {
+            listEl.innerHTML = `<div class="py-6 text-center text-xs text-[var(--muted-foreground)]">${this.tr('Searching 252,447 medicines...', '2,52,447 दवाइयों में खोज रहे हैं...')}</div>`;
+            rows = await ShardDB.searchMedicines(q, 50);
+          } else {
+            rows = this.getIndiaPharma().slice(0, 40);
+          }
+        } else {
+          if (q && /^\d{8,14}$/.test(q.trim())) {
+            const hit = await ShardDB.lookupBarcode(q.trim());
+            rows = hit ? [hit] : [];
+          } else {
+            const realLocal = this.getRealBarcodes().filter(x => !q || x.name.toLowerCase().includes(q.toLowerCase()) || x.barcode.includes(q)).slice(0, 30);
+            rows = realLocal.length >= 10 ? realLocal : [...realLocal, ...(await ShardDB.sampleBarcodes(30 - realLocal.length, q))];
+          }
+        }
+        listEl.innerHTML = rows.map(x => `
           <div class="flex items-center justify-between gap-2.5 py-2 border-b border-[var(--card-border)] text-xs">
-            ${renderProductMedia(x, 42)}
+            ${renderProductMedia(x, 40)}
             <div class="min-w-0 flex-1">
-              <div class="font-bold truncate">${esc(x.name)}</div>
-              <div class="text-[11px] text-[var(--muted-foreground)] truncate">${esc(x.company)} ${x.barcode ? '• <span class="font-mono">' + esc(x.barcode) + '</span>' : '• ' + esc(x.salt)}</div>
+              <div class="font-bold truncate">${esc(x.name)} ${x.discontinued ? `<span class="badge badge-err">Off</span>` : ''}</div>
+              <div class="text-[11px] text-[var(--muted-foreground)] truncate">${esc(x.company)} ${x.barcode ? '• <span class="font-mono">' + esc(x.barcode) + '</span>' : '• ' + esc(x.salt || '') + (x.mrp ? ' • ' + fmtINR(x.mrp) : '')}</div>
             </div>
             <div class="flex gap-1 shrink-0">
               <button onclick="app.closeModal(); app.lookupBarcode('${esc(x.barcode || x.name).replace(/'/g, "\\'")}')" class="md-btn md-btn-secondary !py-1 !px-2 text-[11px]">${this.tr('View', 'देखें')}</button>
-              <button onclick="app.quickAddFromMaster('${esc(x.barcode || x.name).replace(/'/g, "\\'")}'); app.closeModal();" class="md-btn md-btn-primary !py-1 !px-2 text-[11px]">${this.tr('+ Add', '+ जोड़ें')}</button>
             </div>
           </div>
-        `).join('') || `<div class="py-8 text-center text-xs text-[var(--muted-foreground)]">${this.tr('No matches found.', 'कोई मैच नहीं मिला।')}</div>`;
+        `).join('') || `<div class="py-8 text-center text-xs text-[var(--muted-foreground)]">${this.tr('No matches found. Try another keyword or full 13-digit barcode.', 'कोई मैच नहीं मिला। दूसरा नाम या पूरा बारकोड लिखें।')}</div>`;
       };
-      this.openModal(this.tr('Preloaded Offline Database', 'ऑफ़लाइन मास्टर डेटाबेस'), `
+
+      this.openModal(this.tr('India Master Database (275K+)', 'इंडिया मास्टर डेटाबेस (2.75L+)'), `
         <div class="space-y-3">
-          <div class="flex gap-1.5">
-            <button id="db-tab-real" onclick="app._dbTab='real'; app._refreshDbModal();" class="md-btn md-btn-primary !py-1.5 !px-3 text-xs">${this.tr(`Real Barcodes (${real.length})`, `असली बारकोड (${real.length})`)}</button>
-            <button id="db-tab-pharma" onclick="app._dbTab='pharma'; app._refreshDbModal();" class="md-btn md-btn-secondary !py-1.5 !px-3 text-xs">${this.tr(`Indian Pharma (${pharma.length})`, `इंडियन फ़ार्मा (${pharma.length})`)}</button>
+          <div class="flex flex-wrap gap-1.5">
+            <button id="db-tab-pharma" onclick="app._dbTab='pharma'; app._refreshDbModal();" class="md-btn ${filter==='pharma'?'md-btn-primary':'md-btn-secondary'} !py-1.5 !px-3 text-xs">${this.tr(`Medicines (${st.pharmaBrands.toLocaleString('en-IN')})`, `दवाइयाँ (${st.pharmaBrands.toLocaleString('en-IN')})`)}</button>
+            <button id="db-tab-real" onclick="app._dbTab='real'; app._refreshDbModal();" class="md-btn ${filter==='real'?'md-btn-primary':'md-btn-secondary'} !py-1.5 !px-3 text-xs">${this.tr(`Barcodes (${st.realBarcodes.toLocaleString('en-IN')})`, `बारकोड (${st.realBarcodes.toLocaleString('en-IN')})`)}</button>
           </div>
-          <input id="db-search-inp" class="md-input" placeholder="${this.tr('Search brand, barcode, company, or salt...', 'ब्रांड, बारकोड, कंपनी या सॉल्ट खोजें...')}" oninput="app._refreshDbModal()" />
-          <div id="db-browser-list" class="max-h-96 overflow-y-auto">${renderRows(filter, query)}</div>
-          <div class="text-[11px] text-[var(--muted-foreground)]">${this.tr('Showing top 60 matches — type to filter across all items instantly.', 'एक बार में शीर्ष 60 परिणाम दिख रहे हैं — फ़िल्टर करने के लिए नाम या बारकोड लिखें।')}</div>
+          <input id="db-search-inp" class="md-input" value="${esc(query)}" placeholder="${this.tr('Type 2+ letters (e.g. dolo, telma, augmentin) or paste exact barcode...', '2+ अक्षर लिखें (जैसे dolo, telma, augmentin) या बारकोड डालें...')}" oninput="clearTimeout(app._dbDeb); app._dbDeb=setTimeout(()=>app._refreshDbModal(),180);" />
+          <div id="db-browser-list" class="max-h-80 overflow-y-auto"></div>
+          <div class="text-[11px] text-[var(--muted-foreground)] border-t border-[var(--card-border)] pt-2">
+            <b>Sources:</b> PackSense India (Open Food Facts, ODbL, Dec 2026) • Open Beauty/Products/Food Facts • Indian Medicine Dataset (252K+) • 1-800-LLMs Indian Medicines (uses/side-effects/photos). Reference MRPs should be verified on physical pack.
+          </div>
         </div>
       `);
-      this._dbTab = filter;
       this._refreshDbModal = () => {
         const q = document.getElementById('db-search-inp')?.value || '';
-        const listEl = document.getElementById('db-browser-list');
-        if (listEl) listEl.innerHTML = renderRows(this._dbTab, q);
-        const t1 = document.getElementById('db-tab-real');
-        const t2 = document.getElementById('db-tab-pharma');
+        const t1 = document.getElementById('db-tab-pharma');
+        const t2 = document.getElementById('db-tab-real');
         if (t1 && t2) {
-          t1.className = 'md-btn !py-1.5 !px-3 text-xs ' + (this._dbTab === 'real' ? 'md-btn-primary' : 'md-btn-secondary');
-          t2.className = 'md-btn !py-1.5 !px-3 text-xs ' + (this._dbTab === 'pharma' ? 'md-btn-primary' : 'md-btn-secondary');
+          t1.className = 'md-btn !py-1.5 !px-3 text-xs ' + (this._dbTab === 'pharma' ? 'md-btn-primary' : 'md-btn-secondary');
+          t2.className = 'md-btn !py-1.5 !px-3 text-xs ' + (this._dbTab === 'real' ? 'md-btn-primary' : 'md-btn-secondary');
         }
+        drawList(this._dbTab, q);
       };
+      drawList(filter, query);
     },
 
     downloadSampleCSV() {

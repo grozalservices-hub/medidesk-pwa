@@ -1,0 +1,31 @@
+{
+  "version": "2026-12-21",
+  "totalBarcodes": 22903,
+  "photoBarcodes": 309,
+  "totalMedicines": 252447,
+  "enrichedMedicines": 12037,
+  "totalSalts": 11747,
+  "barcodeShards": 64,
+  "saltShards": 128,
+  "medShardCount": 688,
+  "sources": [
+    {
+      "name": "PackSense India (Open Food Facts, ODbL)",
+      "release": "2026-12-03",
+      "rows": 22585
+    },
+    {
+      "name": "Open Beauty / Products / Food Facts (photo-verified)",
+      "rows": 309
+    },
+    {
+      "name": "Indian Medicine Dataset (public GitHub CSV)",
+      "rows": 252447
+    },
+    {
+      "name": "1-800-LLMs Indian Medicines (uses, side effects, images)",
+      "rows": 12037
+    }
+  ],
+  "note": "Reference MRPs & community entries should be verified against physical pack before billing."
+}
