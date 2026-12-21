@@ -317,6 +317,27 @@
   // ---------------- Master Reference Catalog (Works 100% Offline!) ----------------
   const MASTER_CATALOG = [
     {
+      barcode: '8901138500764',
+      name: 'Himalaya Purim Tablets',
+      company: 'Himalaya Wellness Company',
+      category: 'Ayurvedic Proprietary Medicine',
+      dosageForm: 'Tablet',
+      pack: '60 tablets',
+      packaging: 'Plastic Bottle',
+      salt: 'Nimba (32mg), Guduchi (32mg), Varuna (32mg), Triphala (31mg), Vidanga (31mg), Bhringaraja (31mg), Kalamegha (31mg), Haridra (36mg), Aragvadha (36mg), Bakuchi (36mg), Pushkara (36mg), Katuka (36mg)',
+      saltKey: '',
+      mrp: 178.0,
+      gst: 12,
+      hsn: '30049011',
+      rx: 'OTC',
+      color: '#0f766e',
+      shape: 'bottle',
+      img: '',
+      src: 'VERIFIED_USER',
+      intro: 'Acne and dermatitis of various aetiologies. Dosage: 1 to 2 tablets twice daily, or as directed by your doctor. Store in a dry place away from direct heat & sunlight. Do not refrigerate. (Verified from pack photos: Batch 372600294, Exp 05/2029, USP ₹2.97/tab.)',
+      introHi: 'मुंहासे (Acne) और त्वचा की सूजन/डर्मेटाइटिस में उपयोगी। खुराक: दिन में 2 बार 1 से 2 टैबलेट या डॉक्टर के अनुसार। ठंडी व सूखी जगह रखें, फ्रिज में न रखें।'
+    },
+    {
       barcode: '8901148201014', name: 'Dolo 650 Tablet', company: 'Micro Labs Ltd', category: 'Tablet',
       salt: 'Paracetamol (650mg)', saltKey: 'paracetamol 650mg', pack: '15 Tabs / Strip', mrp: 33.8,
       gst: 12, hsn: '30049099', rx: 'OTC', color: '#0ea5e9', shape: 'strip',
@@ -1465,7 +1486,7 @@
       if (opts.jumpTab && this.tab !== 'scan') this.tab = 'scan';
       this.render();
       if (!opts.silent) this.scrollToScanResult();
-      if (detectedCo) this.filterLinkCandidates(detectedCo.brand);
+      // Intentionally do NOT auto-search by GS1 company prefix to prevent unrelated drug suggestions (e.g. Himadol under Himalaya)
     },
 
     linkBarcodeToMedicine(barcode, medName) {
@@ -2145,7 +2166,7 @@
 
       let resultHTML = '';
       if (r && r.source === 'not_found') {
-        const defaultHits = this.getIndiaPharma().slice(0, 6);
+        const defaultHits = [];
         const co = r.detectedCo;
         const coEsc = co ? esc(co.brand).replace(/'/g, "\\'") : '';
         resultHTML = `<div class="card p-4 sm:p-5 space-y-3">
@@ -2155,8 +2176,8 @@
                 <span>${this.tr('Not in Open DB yet:', 'ओपन DB में नहीं मिला:')}</span>
                 <span class="font-mono">${esc(r.query)}</span>
               </div>
-              ${co ? `<div class="mt-1 inline-flex flex-wrap items-center gap-1.5 badge badge-ok">
-                ${this.tr(`Detected Brand: ${co.brand} (GS1 ${co.prefix} • ${co.count} verified items)`, `पहचानी गई कंपनी: ${co.brand} (GS1 ${co.prefix} • ${co.count} सत्यापित प्रोडक्ट)`)}
+              ${co ? `<div class="mt-1.5 text-[11px] leading-snug px-2.5 py-1.5 rounded-lg" style="background: var(--content); border: 1px solid var(--card-border);">
+                ${this.tr(`Company prefix hint: <b>${co.brand}</b> (GS1 ${co.prefix}) — exact product name is not in the free open DB.`, `कंपनी प्रीफ़िक्स संकेत: <b>${co.brand}</b> (GS1 ${co.prefix}) — सटीक प्रोडक्ट नाम फ्री ओपन DB में उपलब्ध नहीं है।`)}
               </div>` : ''}
               <p class="text-xs text-[var(--muted-foreground)] mt-1.5 leading-relaxed">${this.tr(
                 'Link this barcode once to any of the 2,52,447 Indian medicines below, OR save it as a new product — next scan opens in <5ms offline forever.',
@@ -2166,10 +2187,10 @@
             <button onclick="app.openAddProductModal('${esc(r.query)}', '${coEsc}')" class="md-btn md-btn-primary !py-1.5 !px-3 text-xs shrink-0">${this.tr('+ Save New Product', '+ नया प्रोडक्ट सेव')}</button>
           </div>
           ${r.gs1 ? `<div class="badge badge-info">GS1 DataMatrix Detected • Exp: ${esc(r.gs1.exp || '-')} • Batch: ${esc(r.gs1.batch || '-')}</div>` : ''}
-          <input class="md-input" value="${co ? esc(co.brand) : ''}" placeholder="${this.tr('Type medicine name, salt, or company (e.g. himalaya, dolo, pan-d)...', 'दवा का नाम, सॉल्ट या कंपनी लिखें (जैसे himalaya, dolo, pan-d)...')}"
+          <input class="md-input" value="" placeholder="${this.tr('Type exact product name to link (e.g. purim, dolo, pan-d)...', 'दवा का नाम, सॉल्ट या कंपनी लिखें (जैसे himalaya, dolo, pan-d)...')}"
             oninput="app.filterLinkCandidates(this.value)" />
           <div id="link-med-results" data-bc="${esc(r.query)}" class="max-h-64 overflow-y-auto">
-            ${defaultHits.map(m => `
+            ${defaultHits.length === 0 ? `<div class="text-xs text-[var(--muted-foreground)] py-2">${this.tr('Type 2+ letters of the product name above to search all 2,52,447 medicines, or tap <b>+ Save New Product</b> to enter the exact pack details.', 'ऊपर प्रोडक्ट के नाम के 2+ अक्षर लिखकर खोजें, या सही पैक विवरण जोड़ने के लिए <b>+ नया प्रोडक्ट सेव</b> दबाएँ।')}</div>` : defaultHits.map(m => `
               <div class="flex items-center justify-between gap-2 py-2 border-b border-[var(--card-border)] text-xs">
                 <div class="min-w-0">
                   <div class="font-bold truncate">${esc(m.name)}</div>
@@ -2207,7 +2228,7 @@
                       <span class="badge badge-neutral">${esc(p.category || 'Medicine')}</span>
                       <span class="badge ${p.rx === 'H1' ? 'badge-err' : p.rx === 'H' ? 'badge-warn' : 'badge-ok'}">Schedule ${esc(p.rx || 'OTC')}</span>
                       <span class="badge ${r.source === 'local' ? 'badge-ok' : r.source === 'online' ? 'badge-info' : 'badge-neutral'}">
-                        ${r.source === 'local' ? this.tr('Local Stock (<5ms)', 'लोकल स्टॉक (<5ms)') : r.source === 'online' ? this.tr('Live Open DB (Cached)', 'लाइव ओपन DB (कैश)') : r.source === 'verified_db' ? this.tr('Verified Barcode DB', 'सत्यापित बारकोड DB') : r.source === 'pharma_db' ? this.tr('Indian Pharma DB', 'इंडियन फ़ार्मा DB') : (p.src === 'VERIFIED_USER' ? this.tr('Shop Verified', 'दुकान वेरीफ़ाइड') : this.tr('Master Catalog (Offline)', 'मास्टर कैटलॉग (ऑफ़लाइन)'))}
+                        ${r.source === 'local' ? this.tr('Local Stock (<5ms)', 'लोकल स्टॉक (<5ms)') : r.source === 'online' ? this.tr('Live Open DB (Cached)', 'लाइव ओपन DB (कैश)') : r.source === 'verified_db' ? this.tr('Open Community DB', 'ओपन कम्युनिटी DB') : r.source === 'pharma_db' ? this.tr('Indian Pharma DB', 'इंडियन फ़ार्मा DB') : (p.src === 'VERIFIED_USER' ? this.tr('Shop Verified', 'दुकान वेरीफ़ाइड') : this.tr('Master Catalog (Offline)', 'मास्टर कैटलॉग (ऑफ़लाइन)'))}
                       </span>
                     </div>
                     <h2 class="text-lg sm:text-xl font-bold leading-snug">${esc(p.name)}</h2>
