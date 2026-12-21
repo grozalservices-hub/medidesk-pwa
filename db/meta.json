@@ -1,7 +1,7 @@
 {
-  "version": "2026-12-21b",
-  "totalBarcodes": 39661,
-  "photoBarcodes": 309,
+  "version": "2026-12-21c",
+  "totalBarcodes": 38671,
+  "photoBarcodes": 9116,
   "totalMedicines": 252447,
   "enrichedMedicines": 12037,
   "totalSalts": 11747,
@@ -38,11 +38,11 @@
     }
   ],
   "note": "Reference MRPs & community entries should be verified against physical pack before billing.",
-  "indian890Barcodes": 20721,
+  "indian890Barcodes": 20569,
   "barcodeSources": {
-    "PS": 22585,
-    "OBF": 14890,
-    "OPF": 2161,
+    "OBF": 14638,
+    "OPF": 2113,
+    "PS": 21895,
     "OFF": 25
   },
   "globalDumpStats": {
@@ -50,5 +50,7 @@
     "openProductsFactsTotal": 52208,
     "obfAdded": 14646,
     "opfAdded": 2112
-  }
+  },
+  "cleanedDroppedInvalidGTIN": 823,
+  "cleanedDroppedBadNames": 167
 }

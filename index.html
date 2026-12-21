@@ -731,7 +731,9 @@
   function renderProductMedia(prod, size = 84) {
     if (prod && prod.img && /^https:\/\//.test(prod.img)) {
       const fallbackSvg = productArtworkSVG(prod, size).replace(/"/g, '&quot;');
-      return `<div class="rounded-xl overflow-hidden bg-white border border-[var(--border)] flex items-center justify-center shrink-0" style="width:${size}px;height:${size}px;">
+      const safeUrl = esc(prod.img).replace(/'/g, '&#39;');
+      const safeTitle = esc(prod.name).replace(/'/g, '&#39;');
+      return `<div onclick="if(event){event.stopPropagation();} app.openPhotoZoom('${safeUrl}', '${safeTitle}')" title="Tap to zoom photo" class="rounded-xl overflow-hidden bg-white border border-[var(--border)] flex items-center justify-center shrink-0 cursor-zoom-in" style="width:${size}px;height:${size}px;">
         <img src="${esc(prod.img)}" alt="${esc(prod.name)}" loading="lazy"
           style="width:100%;height:100%;object-fit:contain;padding:4px;"
           onerror="this.parentElement.innerHTML='${fallbackSvg}'" />
@@ -762,6 +764,66 @@
       }
     }
     return out;
+  }
+
+  // Strict GTIN-8/12/13/14 check-digit validation (rejects corrupt/blurry camera scans!)
+  function isValidGTIN(code) {
+    const c = String(code || '').trim();
+    if (!/^\d+$/.test(c) || ![8, 12, 13, 14].includes(c.length)) return false;
+    let sum = 0;
+    const body = c.slice(0, -1).split('').reverse();
+    for (let i = 0; i < body.length; i++) sum += Number(body[i]) * (i % 2 === 0 ? 3 : 1);
+    const check = (10 - (sum % 10)) % 10;
+    return check === Number(c[c.length - 1]);
+  }
+
+  // Exact leading-zero GTIN equivalence (UPC-A 12 <-> EAN-13 0+12 <-> GTIN-14)
+  function gtinCandidates(raw) {
+    const c = String(raw || '').trim();
+    if (!/^\d{8,14}$/.test(c)) return [c];
+    const set = new Set([c]);
+    const stripped = c.replace(/^0+/, '');
+    if (stripped.length >= 8) set.add(stripped);
+    if (c.length === 12) set.add('0' + c);
+    if (c.length === 13 && c.startsWith('0')) set.add(c.slice(1));
+    if (c.length === 14 && c.startsWith('0')) { set.add(c.slice(1)); if (c.startsWith('00')) set.add(c.slice(2)); }
+    return [...set];
+  }
+
+  // Accurate Dosage Form & Packaging extractor for Indian medicines + FMCG/OTC
+  function detectDosageForm(prod) {
+    const txt = `${prod?.name || ''} ${prod?.pack || ''} ${prod?.category || ''} ${prod?.packaging || ''}`.toLowerCase();
+    const rules = [
+      [/softgel|soft gelatin/, 'Softgel Capsule'],
+      [/capsule|cap\b|caps\b/, 'Capsule'],
+      [/tablet|\btab\b|\btabs\b|\bdt\b|\bsr\b|\ber\b|\bpr\b|\bmd\b/, 'Tablet'],
+      [/eye\s*\/\s*ear|eye drop|ear drop|ophthalmic/, 'Eye / Ear Drops'],
+      [/nasal spray|nasal drop/, 'Nasal Spray / Drops'],
+      [/oral drop|paediatric drop|pediatric drop|\bdrops\b/, 'Oral Drops'],
+      [/suspension|\bsusp\b/, 'Oral Suspension'],
+      [/syrup|\bsyp\b|elixir/, 'Syrup'],
+      [/inhaler|rotacap|respule|nebul/, 'Inhaler / Respule'],
+      [/injection|\binj\b|vial|ampoule|infusion|\biv\b/, 'Injection / IV'],
+      [/ointment|\boint\b/, 'Ointment'],
+      [/dusting powder/, 'Dusting Powder'],
+      [/powder|sachet|granule/, 'Powder / Sachet'],
+      [/\bgel\b/, 'Topical Gel'],
+      [/sunscreen|serum|moisturiz|cream/, 'Cream / Topical'],
+      [/lotion/, 'Lotion'],
+      [/face\s*wash|body\s*wash|cleanser/, 'Wash / Cleanser'],
+      [/shampoo|conditioner/, 'Shampoo / Hair Care'],
+      [/toothpaste|oral paste/, 'Toothpaste'],
+      [/mouthwash/, 'Mouthwash'],
+      [/soap|handwash|bar\b/, 'Soap / Wash'],
+      [/spray|deo|aerosol/, 'Spray'],
+      [/liquid|antiseptic|solution/, 'Liquid Solution'],
+      [/oil\b/, 'Oil'],
+      [/wipes|diaper|pad|napkin/, 'Hygiene / Care'],
+    ];
+    for (const [re, label] of rules) {
+      if (re.test(txt)) return label;
+    }
+    return prod?.src === 'SHARD_MED' || prod?.src === 'INDIA_PHARMA' ? 'Medicine' : 'Packaged Product';
   }
 
   function productArtworkSVG(prod, size = 76) {
@@ -860,31 +922,37 @@
       }
     },
     async lookupBarcode(code) {
-      const c = String(code || '').trim();
-      if (!/^\d{8,14}$/.test(c)) return null;
-      const b = String(this.hash(c, 64)).padStart(2, '0');
-      const shard = await this.fetchJsonCached(`./db/bc/${b}.json`, this.bcCache);
-      if (!shard || !shard[c]) return null;
-      const [name, brand, pack, cat, img, src] = shard[c];
-      return {
-        barcode: c,
-        name: name || `Product ${c}`,
-        company: brand || 'Packaged Brand',
-        pack: pack || '1 Unit',
-        category: cat || 'FMCG / OTC',
-        salt: 'General Packaged Product / OTC',
-        saltKey: '',
-        mrp: 0,
-        gst: src === 'OBF' || src === 'OPF' ? 18 : 12,
-        hsn: src === 'OBF' ? '33049990' : (src === 'OPF' ? '38089400' : '21069099'),
-        rx: 'OTC',
-        color: src === 'OPF' ? '#059669' : (src === 'OBF' ? '#0284c7' : '#f97316'),
-        shape: /ml|liquid|oil|wash|shampoo|lotion|syrup/i.test(name + ' ' + pack) ? 'bottle' : 'box',
-        img: img || '',
-        src: src || 'PS',
-        intro: `Verified real barcode (${src === 'PS' ? 'PackSense India Dec 2026' : src}). Verify pack MRP and set opening stock before billing.`,
-        introHi: `सत्यापित असली बारकोड (${src === 'PS' ? 'PackSense India Dec 2026' : src})। बिलिंग से पहले पैक MRP और स्टॉक सेट करें।`
-      };
+      const cands = gtinCandidates(code);
+      for (const c of cands) {
+        if (!/^\d{8,14}$/.test(c)) continue;
+        const b = String(this.hash(c, 64)).padStart(2, '0');
+        const shard = await this.fetchJsonCached(`./db/bc/${b}.json`, this.bcCache);
+        if (!shard || !shard[c]) continue;
+        const [name, brand, pack, cat, img, src, pkg] = shard[c];
+        const prod = {
+          barcode: c,
+          name: name || `Product ${c}`,
+          company: brand || 'Not listed',
+          pack: pack || 'Check pack',
+          packaging: pkg || '',
+          category: cat || 'FMCG / OTC',
+          salt: 'General Packaged Product / OTC',
+          saltKey: '',
+          mrp: 0,
+          gst: src === 'OBF' || src === 'OPF' ? 18 : 12,
+          hsn: src === 'OBF' ? '33049990' : (src === 'OPF' ? '38089400' : '21069099'),
+          rx: 'OTC',
+          color: src === 'OPF' ? '#059669' : (src === 'OBF' ? '#0284c7' : '#f97316'),
+          shape: /ml|liquid|oil|wash|shampoo|lotion|syrup/i.test(name + ' ' + pack) ? 'bottle' : 'box',
+          img: img || '',
+          src: src || 'PS',
+          intro: `Community Open DB match (${src === 'PS' ? 'PackSense India Dec 2026' : src}). Cross-check pack label & MRP; tap Edit to fix any detail.`,
+          introHi: `ओपन कम्युनिटी DB मैच (${src === 'PS' ? 'PackSense India Dec 2026' : src})। पैक लेबल व MRP जाँच लें; सुधारने के लिए Edit दबाएँ।`
+        };
+        prod.dosageForm = detectDosageForm(prod);
+        return prod;
+      }
+      return null;
     },
     rowToMed(row) {
       // [name, mrp, mfr, pack, salt, disc, uses?, side_fx?, img?]
@@ -1167,7 +1235,9 @@
     },
 
     async enrichProductPhotoLive(prod) {
-      if (!prod || prod.img || !prod.barcode || !/^\d{8,14}$/.test(prod.barcode) || this.state.ui.isOffline) return;
+      if (!prod || !prod.barcode || !/^\d{8,14}$/.test(prod.barcode) || this.state.ui.isOffline) return;
+      const needsAny = !prod.img || !prod.packaging || prod.company === 'Not listed' || prod.pack === 'Check pack' || String(prod.salt || '').startsWith('General');
+      if (!needsAny) return;
       const hosts = [
         `https://world.openfoodfacts.org/api/v2/product/${prod.barcode}.json`,
         `https://world.openbeautyfacts.org/api/v2/product/${prod.barcode}.json`,
@@ -1176,24 +1246,35 @@
       try {
         const winner = await Promise.any(hosts.map(async (url) => {
           const ctrl = new AbortController();
-          const t = setTimeout(() => ctrl.abort(), 5000);
+          const t = setTimeout(() => ctrl.abort(), 5500);
           try {
             const r = await fetch(url, { signal: ctrl.signal });
             clearTimeout(t);
             if (!r.ok) throw new Error('404');
             const d = await r.json();
-            const img = d?.product?.image_front_small_url || d?.product?.image_front_url || '';
-            if (!img) throw new Error('noimg');
-            return { img, ing: d?.product?.ingredients_text || '' };
+            if (!d || d.status !== 1 || !d.product) throw new Error('empty');
+            return d.product;
           } catch (e) { clearTimeout(t); throw e; }
         }));
-        if (this.lastScanResult?.product?.barcode === prod.barcode) {
-          this.lastScanResult.product.img = winner.img;
-          if (winner.ing && String(this.lastScanResult.product.salt || '').startsWith('General')) {
-            this.lastScanResult.product.salt = String(winner.ing).replace(/\n/g, ' ').slice(0, 140);
-          }
+        const cur = this.lastScanResult?.product;
+        if (!cur || cur.barcode !== prod.barcode) return;
+        let changed = false;
+        const img = winner.image_front_url || winner.image_front_small_url || winner.image_small_url || '';
+        if (!cur.img && img.startsWith('https://')) { cur.img = img; changed = true; }
+        if ((!cur.company || cur.company === 'Not listed') && winner.brands) { cur.company = String(winner.brands).split(',')[0].trim(); changed = true; }
+        if ((!cur.pack || cur.pack === 'Check pack') && winner.quantity) { cur.pack = String(winner.quantity).trim(); changed = true; }
+        if (!cur.packaging && winner.packaging) { cur.packaging = String(winner.packaging).split(',')[0].trim(); changed = true; }
+        if (winner.ingredients_text && String(cur.salt || '').startsWith('General')) {
+          cur.salt = String(winner.ingredients_text).replace(/\n/g, ' ').slice(0, 150);
+          changed = true;
+        }
+        cur.dosageForm = detectDosageForm(cur);
+        if (changed) {
           if (!this.state.customCatalog) this.state.customCatalog = [];
-          this.state.customCatalog.unshift({ ...this.lastScanResult.product });
+          this.state.customCatalog = [
+            { ...cur },
+            ...this.state.customCatalog.filter(x => x.barcode !== cur.barcode)
+          ].slice(0, 300);
           StoreDB.save(this.state);
           if (this.tab === 'scan') this.render();
         }
@@ -1228,18 +1309,20 @@
       const gs1 = parseGS1Code(rawQuery);
       const q = gs1.barcode;
       if (!q) return;
+      const isBarcode = /^\d{8,14}$/.test(q);
+      const cands = isBarcode ? gtinCandidates(q) : [q];
       this.lastScanCode = q;
       this.lastGS1 = gs1.isGS1 ? gs1 : null;
       const ql = q.toLowerCase();
 
-      // 0. Check learned barcode aliases (links real scanned strip barcode -> pharma medicine!)
-      const aliasTarget = (this.state.barcodeAliases || {})[q];
+      // 0. Check learned barcode aliases (exact GTIN match only for numeric barcodes!)
+      const aliasTarget = cands.map(c => (this.state.barcodeAliases || {})[c]).find(Boolean) || null;
       const matchLocal = (codeOrName) =>
-        this.state.inventory.find(i => i.barcode === codeOrName) ||
+        this.state.inventory.find(i => i.barcode && i.barcode === codeOrName) ||
         this.state.inventory.find(i => i.name.toLowerCase() === String(codeOrName).toLowerCase());
 
-      let localItem = this.state.inventory.find(i => i.barcode === q) || (aliasTarget ? matchLocal(aliasTarget) : null);
-      if (!localItem) {
+      let localItem = this.state.inventory.find(i => i.barcode && cands.includes(i.barcode)) || (aliasTarget ? matchLocal(aliasTarget) : null);
+      if (!localItem && !isBarcode) {
         localItem = this.state.inventory.find(i => i.name.toLowerCase().includes(ql) || (i.salt || '').toLowerCase().includes(ql));
       }
       if (localItem) {
@@ -1256,8 +1339,8 @@
 
       // 1. Real verified barcodes + learned customCatalog + Indian Pharma + Demo catalog (100% offline!)
       const pool = [...(this.state.customCatalog || []), ...this.getRealBarcodes(), ...this.getIndiaPharma(), ...MASTER_CATALOG];
-      let ref = pool.find(i => i.barcode && i.barcode === q) || (aliasTarget ? pool.find(i => i.name.toLowerCase() === String(aliasTarget).toLowerCase()) : null);
-      if (!ref) {
+      let ref = pool.find(i => i.barcode && cands.includes(i.barcode)) || (aliasTarget ? pool.find(i => i.name.toLowerCase() === String(aliasTarget).toLowerCase()) : null);
+      if (!ref && !isBarcode) {
         ref = pool.find(i => i.name.toLowerCase().includes(ql) || (i.salt && i.salt.toLowerCase().includes(ql) && !i.salt.toLowerCase().startsWith('general otc')));
       }
       if (ref) {
@@ -1294,7 +1377,7 @@
           if (opts.jumpTab && this.tab !== 'scan') this.tab = 'scan';
           this.render();
           // Fetch real live photo silently in background if missing!
-          if (!sbc.img) this.enrichProductPhotoLive(sbc);
+          this.enrichProductPhotoLive(sbc);
           return;
         }
       }
@@ -1347,14 +1430,15 @@
             category: (String(p.categories || '').split(',')[0].trim() || (winner.tag === 'OBF' ? 'Personal Care' : 'FMCG / OTC')),
             salt: p.ingredients_text ? String(p.ingredients_text).replace(/\n/g, ' ').slice(0, 140) : 'General OTC / Consumer Product',
             saltKey: '',
-            pack: p.quantity || '1 Unit',
+            pack: p.quantity || 'Check pack',
+            packaging: String(p.packaging || '').split(',')[0].trim(),
             mrp: 0,
             gst: winner.tag === 'OFF' ? 12 : 18,
             hsn: winner.tag === 'OBF' ? '33049990' : (winner.tag === 'OPF' ? '38089400' : '21069099'),
             rx: 'OTC',
             color: winner.tag === 'OPF' ? '#059669' : '#0284c7',
             shape: 'box',
-            img: p.image_front_small_url || p.image_front_url || '',
+            img: p.image_front_url || p.image_front_small_url || '',
             src: winner.tag,
             intro: `Live match from ${winner.tag} Open Barcode Database. Set shop MRP & stock to start billing.`,
             introHi: `${winner.tag} लाइव बारकोड डेटाबेस से प्राप्त। बिलिंग के लिए दुकान का MRP और स्टॉक सेट करें।`
@@ -1362,6 +1446,7 @@
           if (!this.state.customCatalog) this.state.customCatalog = [];
           this.state.customCatalog.unshift(external);
           this.save({ type: 'CATALOG_CACHED', summary: `Cached live (${winner.tag}): ${external.name}` });
+          external.dosageForm = detectDosageForm(external);
           this.lastScanResult = { source: 'online', product: external, localItem: null, substitutes: [], gs1: gs1.isGS1 ? gs1 : null };
           playBeep('ok');
           if (opts.jumpTab && this.tab !== 'scan') this.tab = 'scan';
@@ -1461,7 +1546,11 @@
       }
       try {
         this.cameraStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'environment' } },
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          },
           audio: false
         });
         this.scannerActive = true;
@@ -1469,19 +1558,39 @@
         if (box) {
           box.classList.remove('hidden');
           const video = document.getElementById('camera-video');
+          const hint = document.getElementById('camera-hint');
           video.srcObject = this.cameraStream;
           await video.play();
           if ('BarcodeDetector' in window) {
             const detector = new BarcodeDetector({ formats: ['ean_13','ean_8','code_128','code_39','qr_code','data_matrix','upc_a','upc_e','itf'] });
+            let candidate = '', count = 0, lastAt = 0;
             const loop = async () => {
               if (!this.scannerActive) return;
               try {
                 const codes = await detector.detect(video);
                 if (codes && codes.length > 0) {
-                  const val = codes[0].rawValue;
-                  this.stopCamera();
-                  this.handleBarcodeScanned(val, 'camera');
-                  return;
+                  const raw = String(codes[0].rawValue || '').trim();
+                  const fmt = String(codes[0].format || '');
+                  const gs1Check = parseGS1Code(raw);
+                  const isNumericFmt = ['ean_13','ean_8','upc_a','upc_e'].includes(fmt) || /^\d{8,14}$/.test(gs1Check.barcode);
+                  // Strict GTIN checksum guard rejects glare/blur misreads!
+                  const ok = !isNumericFmt || gs1Check.isGS1 || isValidGTIN(gs1Check.barcode);
+                  if (ok && raw) {
+                    const now = Date.now();
+                    if (raw === candidate && (now - lastAt) < 1600) {
+                      count++;
+                    } else {
+                      candidate = raw; count = 1; lastAt = now;
+                    }
+                    if (hint) hint.textContent = count >= 2 ? 'Locked! Loading product...' : `Reading ${gs1Check.barcode} — hold steady...`;
+                    if (count >= 2) {
+                      this.stopCamera();
+                      this.handleBarcodeScanned(raw, 'camera');
+                      return;
+                    }
+                  } else if (hint) {
+                    hint.textContent = 'Blurry read rejected — hold barcode flat & steady';
+                  }
                 }
               } catch {}
               this.cameraRAF = requestAnimationFrame(loop);
@@ -1530,9 +1639,13 @@
         const detector = new BarcodeDetector({ formats: ['ean_13','ean_8','code_128','code_39','qr_code','data_matrix','upc_a','upc_e','itf'] });
         const codes = await detector.detect(bitmap);
         if (bitmap.close) bitmap.close();
-        if (codes && codes.length > 0 && codes[0].rawValue) {
+        const validCode = (codes || []).find(c => {
+          const g = parseGS1Code(c.rawValue);
+          return g.isGS1 || !/^\d{8,14}$/.test(g.barcode) || isValidGTIN(g.barcode);
+        });
+        if (validCode && validCode.rawValue) {
           this.cameraNotice = null;
-          await this.handleBarcodeScanned(codes[0].rawValue, 'photo');
+          await this.handleBarcodeScanned(validCode.rawValue, 'photo');
         } else {
           this.cameraNotice = {
             title: this.tr('No barcode detected in that photo', 'उस फोटो में बारकोड नहीं मिला'),
@@ -2094,7 +2207,7 @@
                       <span class="badge badge-neutral">${esc(p.category || 'Medicine')}</span>
                       <span class="badge ${p.rx === 'H1' ? 'badge-err' : p.rx === 'H' ? 'badge-warn' : 'badge-ok'}">Schedule ${esc(p.rx || 'OTC')}</span>
                       <span class="badge ${r.source === 'local' ? 'badge-ok' : r.source === 'online' ? 'badge-info' : 'badge-neutral'}">
-                        ${r.source === 'local' ? this.tr('Local Stock (<5ms)', 'लोकल स्टॉक (<5ms)') : r.source === 'online' ? this.tr('Live Open DB (Cached)', 'लाइव ओपन DB (कैश)') : r.source === 'verified_db' ? this.tr('Verified Barcode DB', 'सत्यापित बारकोड DB') : r.source === 'pharma_db' ? this.tr('Indian Pharma DB', 'इंडियन फ़ार्मा DB') : this.tr('Master Catalog (Offline)', 'मास्टर कैटलॉग (ऑफ़लाइन)')}
+                        ${r.source === 'local' ? this.tr('Local Stock (<5ms)', 'लोकल स्टॉक (<5ms)') : r.source === 'online' ? this.tr('Live Open DB (Cached)', 'लाइव ओपन DB (कैश)') : r.source === 'verified_db' ? this.tr('Verified Barcode DB', 'सत्यापित बारकोड DB') : r.source === 'pharma_db' ? this.tr('Indian Pharma DB', 'इंडियन फ़ार्मा DB') : (p.src === 'VERIFIED_USER' ? this.tr('Shop Verified', 'दुकान वेरीफ़ाइड') : this.tr('Master Catalog (Offline)', 'मास्टर कैटलॉग (ऑफ़लाइन)'))}
                       </span>
                     </div>
                     <h2 class="text-lg sm:text-xl font-bold leading-snug">${esc(p.name)}</h2>
@@ -2104,6 +2217,25 @@
                     <div class="text-xs text-[var(--muted-foreground)]">MRP</div>
                     <div class="text-2xl font-bold tabular-nums">${p.mrp ? fmtINR(p.mrp) : this.tr('Set MRP', 'सेट करें')}</div>
                     <div class="text-[11px] text-[var(--muted-foreground)]">GST ${p.gst || 12}% • HSN ${esc(p.hsn || '3004')}</div>
+                  </div>
+                </div>
+
+                <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+                  <div class="rounded-lg p-2" style="background: var(--content); border: 1px solid var(--card-border);">
+                    <div class="text-[var(--muted-foreground)]">${this.tr('Dosage Form', 'डोसेज फ़ॉर्म')}</div>
+                    <div class="font-bold truncate mt-0.5">${esc(p.dosageForm || detectDosageForm(p))}</div>
+                  </div>
+                  <div class="rounded-lg p-2" style="background: var(--content); border: 1px solid var(--card-border);">
+                    <div class="text-[var(--muted-foreground)]">${this.tr('Company', 'कंपनी')}</div>
+                    <div class="font-bold truncate mt-0.5">${esc(p.company || 'Not listed')}</div>
+                  </div>
+                  <div class="rounded-lg p-2" style="background: var(--content); border: 1px solid var(--card-border);">
+                    <div class="text-[var(--muted-foreground)]">${this.tr('Pack Size', 'पैक साइज़')}</div>
+                    <div class="font-bold truncate mt-0.5">${esc(p.pack || 'Check pack')}</div>
+                  </div>
+                  <div class="rounded-lg p-2" style="background: var(--content); border: 1px solid var(--card-border);">
+                    <div class="text-[var(--muted-foreground)]">${this.tr('Packaging', 'पैकेजिंग')}</div>
+                    <div class="font-bold truncate mt-0.5">${esc(p.packaging || (p.shape === 'bottle' ? 'Bottle' : p.shape === 'strip' ? 'Blister Strip' : 'Box / Pack'))}</div>
                   </div>
                 </div>
 
@@ -2132,7 +2264,7 @@
                 <div class="flex flex-wrap gap-2 pt-2">
                   ${local && qty > 0 ? `<button onclick="app.addToSaleCart('${local.id}'); app.go('sale');" class="md-btn md-btn-primary">🛒 ${this.tr('Add to Bill', 'बिल में जोड़ें')}</button>` : ''}
                   <button onclick="app.addBarcodeToPurchase('${esc(p.barcode)}'); app.go('purchase');" class="md-btn md-btn-secondary">📦 ${this.tr('Add to Purchase', 'परचेज़ में जोड़ें')}</button>
-                  ${!local ? `<button onclick="app.quickAddFromMaster('${esc(p.barcode)}')" class="md-btn md-btn-success">${this.tr('+ Add to My Store', '+ मेरे स्टोर में जोड़ें')}</button>` : `<button onclick="app.openEditProductModal('${local.id}')" class="md-btn md-btn-ghost">${this.tr('Edit', 'एडिट करें')}</button>`}
+                  ${!local ? `<button onclick="app.quickAddFromMaster('${esc(p.barcode || p.name).replace(/'/g, "\\'")}')" class="md-btn md-btn-success">${this.tr('+ Add to My Store', '+ मेरे स्टोर में जोड़ें')}</button><button onclick="app.openFixProductModal()" class="md-btn md-btn-secondary">${this.tr('Edit / Fix Details', 'सही जानकारी लिखें')}</button>` : `<button onclick="app.openEditProductModal('${local.id}')" class="md-btn md-btn-ghost">${this.tr('Edit', 'एडिट करें')}</button>`}
                 </div>
               </div>
             </div>
@@ -2249,7 +2381,7 @@
             <video id="camera-video" class="w-full h-full object-cover" playsinline muted></video>
             <div class="scan-laser"></div>
             <button onclick="app.stopCamera()" class="absolute top-2 right-2 md-btn md-btn-danger !py-1 !px-2 text-xs">${this.tr('Close', 'बंद करें')}</button>
-            <div class="absolute bottom-2 left-0 right-0 text-center text-[11px] text-white/90 bg-black/50 py-1">${this.tr('Point camera at a barcode', 'बारकोड को कैमरे के सामने रखें')}</div>
+            <div id="camera-hint" class="absolute bottom-2 left-0 right-0 text-center text-[11px] text-white/90 bg-black/60 py-1">${this.tr('Hold barcode flat inside frame (auto-verify ON)', 'बारकोड को सीधा रखें (ऑटो-वेरीफ़ाई चालू)')}</div>
           </div>
 
           <details class="pt-1">
@@ -3240,6 +3372,73 @@
         : `*${this.state.store.name}*\nBill: ${b.id} (${b.date})\nCustomer: ${b.customerName}\n\n${lines}\n\n*Total: ${fmtINR(b.total)}*\nPaid: ${fmtINR(b.paid)}${b.total-b.paid>0?` | Due: ${fmtINR(b.total-b.paid)}`:''}\nThank you!`;
       if (navigator.clipboard?.writeText) navigator.clipboard.writeText(txt).catch(()=>{});
       this.toast(this.tr('WhatsApp bill copied!', 'WhatsApp बिल टेक्स्ट कॉपी हो गया!'), 'ok');
+    },
+
+
+    openPhotoZoom(url, title) {
+      if (!url) return;
+      this.openModal(title || this.tr('Product Photo', 'प्रोडक्ट फ़ोटो'), `
+        <div class="flex flex-col items-center gap-3">
+          <img src="${url}" alt="${esc(title)}" class="max-h-[65vh] w-auto rounded-lg object-contain bg-white p-2 border border-[var(--border)]" />
+          <div class="text-xs text-[var(--muted-foreground)]">${this.tr('Verify physical pack label, MRP, and expiry before billing.', 'बिलिंग से पहले पैक लेबल, MRP और एक्सपायरी ज़रूर मिला लें।')}</div>
+        </div>
+      `);
+    },
+
+    openFixProductModal() {
+      const p = this.lastScanResult?.product;
+      if (!p) return;
+      this.openModal(this.tr('Edit / Verify Product Details', 'प्रोडक्ट की सही जानकारी सेव करें'), `
+        <form onsubmit="app.saveFixedProduct(event)" class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+          <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Barcode', 'बारकोड')}</label><input name="barcode" class="md-input font-mono" value="${esc(p.barcode || '')}" /></div>
+          <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Exact Product Name *', 'सही प्रोडक्ट नाम *')}</label><input name="name" required class="md-input" value="${esc(p.name || '')}" /></div>
+          <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Company / Manufacturer', 'कंपनी / निर्माता')}</label><input name="company" class="md-input" value="${esc(p.company === 'Not listed' ? '' : p.company || '')}" /></div>
+          <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Dosage Form', 'डोसेज फ़ॉर्म')}</label><input name="dosageForm" class="md-input" value="${esc(p.dosageForm || detectDosageForm(p))}" placeholder="Tablet, Syrup, Cream, Bottle..." /></div>
+          <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Pack Size', 'पैक साइज़')}</label><input name="pack" class="md-input" value="${esc(p.pack === 'Check pack' ? '' : p.pack || '')}" placeholder="e.g. 10 Tabs, 100ml, 50g" /></div>
+          <div><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Packaging', 'पैकेजिंग')}</label><input name="packaging" class="md-input" value="${esc(p.packaging || '')}" placeholder="e.g. Blister Strip, Bottle, Tube" /></div>
+          <div class="sm:col-span-2"><label class="block mb-1 text-[var(--muted-foreground)]">${this.tr('Salt / Composition', 'सॉल्ट / कंपोजीशन')}</label><input name="salt" class="md-input" value="${esc(p.salt || '')}" /></div>
+          <div><label class="block mb-1 text-[var(--muted-foreground)]">MRP (₹)</label><input name="mrp" type="number" step="0.01" class="md-input tabular-nums" value="${p.mrp || 0}" /></div>
+          <div><label class="block mb-1 text-[var(--muted-foreground)]">GST %</label><select name="gst" class="md-input"><option value="12" ${(p.gst||12)==12?'selected':''}>12%</option><option value="5" ${p.gst==5?'selected':''}>5%</option><option value="18" ${p.gst==18?'selected':''}>18%</option><option value="0" ${p.gst===0?'selected':''}>0%</option></select></div>
+          <div class="sm:col-span-2 flex justify-end gap-2 pt-2">
+            <button type="button" onclick="app.closeModal()" class="md-btn md-btn-secondary">${this.tr('Cancel', 'रद्द करें')}</button>
+            <button type="submit" class="md-btn md-btn-primary">${this.tr('Save Verified Details', 'वेरीफ़ाइड सेव करें')}</button>
+          </div>
+        </form>
+      `);
+    },
+
+    saveFixedProduct(e) {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const prev = this.lastScanResult?.product || {};
+      const updated = {
+        ...prev,
+        barcode: String(fd.get('barcode') || '').trim(),
+        name: String(fd.get('name') || '').trim(),
+        company: String(fd.get('company') || '').trim() || 'Not listed',
+        dosageForm: String(fd.get('dosageForm') || '').trim() || detectDosageForm(prev),
+        pack: String(fd.get('pack') || '').trim() || 'Check pack',
+        packaging: String(fd.get('packaging') || '').trim(),
+        salt: String(fd.get('salt') || '').trim(),
+        saltKey: normSalt(fd.get('salt') || ''),
+        mrp: Number(fd.get('mrp') || 0),
+        gst: Number(fd.get('gst') || 12),
+        src: 'VERIFIED_USER',
+      };
+      if (!this.state.customCatalog) this.state.customCatalog = [];
+      this.state.customCatalog = [
+        updated,
+        ...this.state.customCatalog.filter(x => !(updated.barcode && x.barcode === updated.barcode) && x.name.toLowerCase() !== updated.name.toLowerCase())
+      ];
+      if (updated.barcode) {
+        if (!this.state.barcodeAliases) this.state.barcodeAliases = {};
+        this.state.barcodeAliases[updated.barcode] = updated.name;
+      }
+      this.lastScanResult = { ...this.lastScanResult, source: 'reference', product: updated };
+      this.save({ type: 'PRODUCT_VERIFIED', summary: `Verified: ${updated.name}` });
+      this.closeModal();
+      this.render();
+      this.toast(this.tr('Verified details saved permanently offline!', 'सही जानकारी हमेशा के लिए ऑफ़लाइन सेव हो गई!'), 'ok');
     },
 
     openCatalogBrowser(filter = 'pharma', query = '') {
